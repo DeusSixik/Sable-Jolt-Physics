@@ -74,6 +74,23 @@ Tick time was measured with `/tick query`. Values are min-max.
 > [!CAUTION]
 > Sable's behavior with Jolt may differ from its behavior with Rapier.
 
+## Comparing Jolt with Sable
+
+Run the native physics scenarios with JDK 21 from the repository root.
+
+```shell
+./gradlew :common:physicsParity
+./gradlew :common:physicsParity --tests "*PhysicsParityTest.hangingRope"
+```
+
+On Windows use `gradlew.bat`. The task runs Sable's bundled Rapier and the current
+Jolt adapter in separate scenes without starting Minecraft. It reports the first
+substep outside tolerance and the peak error for each metric. A mismatch fails
+the task. The normal mod build runs independently.
+
+Open `common/build/reports/tests/physicsParity/index.html` for the results.
+See the [scenarios and tolerances](docs/physics-parity.ru.md) for details.
+
 ## Using as a dependency (JitPack)
 
 ```gradle

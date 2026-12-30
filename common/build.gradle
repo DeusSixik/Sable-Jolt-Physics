@@ -6,6 +6,33 @@ architectury {
     common rootProject.enabled_platforms.split(',')
 }
 
+sourceSets {
+    jmh.java.srcDir 'src/headless/java'
+    parity {
+        java.srcDir 'src/headless/java'
+        // Use Loom's named Sable and Minecraft jars, including modCompileOnly.
+        compileClasspath += sourceSets.main.output + sourceSets.main.compileClasspath
+        runtimeClasspath += sourceSets.main.output + sourceSets.main.compileClasspath + sourceSets.main.runtimeClasspath
+    }
+}
+
+tasks.register('physicsParity', Test) {
+    group = 'verification'
+    description = 'Compare Sable Rapier and Jolt on the same physics scenarios.'
+    testClassesDirs = sourceSets.parity.output.classesDirs
+    classpath = sourceSets.parity.runtimeClasspath
+    useJUnitPlatform()
+    maxParallelForks = 1
+    def gameDir = layout.buildDirectory.dir('tmp/physicsParity/game').get().asFile
+    workingDir gameDir
+    systemProperty 'bench.gamedir', gameDir.absolutePath
+    doFirst { gameDir.mkdirs() }
+    testLogging {
+        events 'passed', 'failed', 'skipped'
+        exceptionFormat = 'full'
+    }
+}
+
 jmh {
     jmhVersion = '1.37'
     // Headless run: gradle :common:jmh
@@ -34,6 +61,15 @@ dependencies {
 
 
     compileOnly "com.github.stephengold:jolt-jni-Windows64:$rootProject.jolt_version"
+
+    parityImplementation platform('org.junit:junit-bom:5.11.4')
+    parityImplementation 'org.junit.jupiter:junit-jupiter'
+    parityRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+    def arm64 = System.getProperty('os.arch') in ['aarch64', 'arm64']
+    def nativePlatform = System.getProperty('os.name').startsWith('Windows') ? 'Windows64' :
+            System.getProperty('os.name').startsWith('Mac') ? (arm64 ? 'MacOSX_ARM64' : 'MacOSX64') :
+                    (arm64 ? 'Linux_ARM64' : 'Linux64')
+    parityRuntimeOnly "com.github.stephengold:jolt-jni-${nativePlatform}:$rootProject.jolt_version:ReleaseDp"
 
     modCompileOnly files(rootProject.file("libs/dev.ryanhcode.sable.sable-sable_rapier-1.21.1-2.0.5.jar"))
     modCompileOnly files(rootProject.file("libs/sable-fabric-1.21.1-2.0.5.jar"))
