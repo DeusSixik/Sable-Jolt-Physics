@@ -1,0 +1,122 @@
+// An isolated server-only mod. Neither tests nor templates go into the release jar.
+def sableJar = rootProject.file('libs/sable-neoforge-1.21.1-2.0.5.jar')
+def withCreate = providers.gradleProperty('createMods').isPresent()
+if (withCreate) {
+    apply from: 'create-gametest.gradle'
+}
+// Loom strips JarJar metadata while remapping Sable. Use its nested NeoForge
+// libraries directly in the test server. Rapier is already on modLocalRuntime.
+def testLibraries = tasks.register('extractGameTestLibraries', Sync) {
+    from(zipTree(sableJar)) {
+        include 'META-INF/jarjar/veil-*.jar', 'META-INF/jarjar/sable-companion-*.jar'
+        eachFile { it.path = it.name }
+        includeEmptyDirs = false
+    }
+    into layout.buildDirectory.dir('gameTest/libraries')
+}
+sourceSets {
+    gameTest {
+        compileClasspath += sourceSets.main.compileClasspath + files(sableJar) +
+                fileTree(layout.buildDirectory.dir('gameTest/libraries')).builtBy(testLibraries)
+        if (withCreate) {
+            java.srcDir 'src/createGameTest/java'
+            compileClasspath += configurations.createTestMods +
+                    fileTree(layout.buildDirectory.dir('gameTest/createApi')).builtBy(tasks.named('extractCreateTestApi'))
+        }
+        runtimeClasspath = sourceSets.main.runtimeClasspath.filter {
+            !it.name.startsWith('sable-jolt-physics-common-') &&
+                    !it.name.startsWith('jolt-jni-') && !sourceSets.main.output.contains(it)
+        }
+    }
+}
+
+tasks.named('processGameTestResources') {
+    from(zipTree(sableJar)) {
+        include 'data/sable/structure/physicstest.gravity.nbt'
+        eachFile { it.path = 'data/sable_jolt_tests/structure/room.nbt' }
+        includeEmptyDirs = false
+    }
+}
+
+def testJar = tasks.register('gameTestJar', Jar) {
+    from sourceSets.gameTest.output
+    archiveFileName = 'sable-jolt-tests.jar'
+    destinationDirectory = layout.buildDirectory.dir('gameTest')
+}
+
+def tolerances = [winch: 0.05, lockDrift: 0.05, releasedFall: 0.05, bogieSlip: 0.05,
+                  dampedFall: 0.05, staffLift: 0.05, rideHeight: 0.05, suddenWinch: 0.05]
+if (withCreate) tolerances.putAll([simLock: 0.05, simRope: 0.05, hose: 0.05, offroadHeight: 0.05,
+                                  hoseSlip: 0.05, plateDrift: 0.05, standingHeight: 0.05,
+                                  dragError: 0.05, dragBacktrack: 0.05, offroadCompression: 0.05,
+                                  simReleasedFall: 0.05])
+def servers = ['rapier', 'jolt'].collect { backend ->
+    def runName = "physicsGameTest${backend.capitalize()}"
+    def serverDir = withCreate ? "build/gameTest/create/$backend" : "build/gameTest/$backend"
+    loom.runs.create(runName) {
+        server()
+        source sourceSets.gameTest
+        runDir serverDir
+        ideConfigGenerated false
+        property 'neoforge.enableGameTest', 'true'
+        property 'neoforge.gameTestServer', 'true'
+        property 'neoforge.enabledGameTestNamespaces', 'sable_jolt_tests'
+        property 'sablejolt.testBackend', backend
+        // Failed tests can leave saved trains and sub-levels at the test grid.
+        programArgs '--world', "test-${UUID.randomUUID()}"
+        environmentVariable 'MOD_CLASSES', 'tests%%' + testJar.get().archiveFile.get().asFile.absolutePath
+    }
+    tasks.named("run${runName.capitalize()}") {
+        dependsOn testJar
+        if (backend == 'jolt') dependsOn tasks.named('remapJar')
+        timeout = Duration.ofMinutes(3)
+        doFirst {
+            // Load the packaged mod, including JNI bindings and native resources
+            // in the same module as JoltNative, exactly as on a real server.
+            mainClass.set('net.fabricmc.devlaunchinjector.Main')
+            project.sync {
+                from testLibraries
+                if (withCreate) from configurations.createTestMods
+                if (backend == 'jolt') from tasks.named('remapJar')
+                into file("$serverDir/mods")
+            }
+            def config = file("$serverDir/config/sable_jolt_physics.properties")
+            config.parentFile.mkdirs()
+            config.text = "backend=$backend\nrapier_compatible_physics=true\n"
+            file("$serverDir/measurements.properties").text = ''
+        }
+        doLast {
+            def samples = new Properties()
+            file("$serverDir/measurements.properties").withInputStream { samples.load(it) }
+            if (samples.keySet() != tolerances.keySet() ||
+                    !samples.values().every { Double.isFinite(it.toDouble()) }) {
+                throw new GradleException("Incomplete or invalid $backend GameTest measurements: $samples")
+            }
+        }
+    }
+}
+
+tasks.register('physicsGameTest') {
+    group = 'verification'
+    description = 'Run server physics tests in Minecraft on Rapier and Jolt.'
+    dependsOn servers
+    doLast {
+        def (rapier, jolt) = ['rapier', 'jolt'].collect { backend ->
+            def samples = new Properties()
+            def dir = withCreate ? "build/gameTest/create/$backend" : "build/gameTest/$backend"
+            file("$dir/measurements.properties").withInputStream { samples.load(it) }
+            samples
+        }
+        def failures = []
+        tolerances.each { name, tolerance ->
+            double delta = Math.abs(rapier[name].toDouble() - jolt[name].toDouble())
+            def result = "$name | Rapier=${rapier[name]} Jolt=${jolt[name]} delta=$delta tolerance=$tolerance blocks"
+            if (delta <= tolerance) {
+                logger.lifecycle("PASS $result")
+            } else {
+                failures.add(result)
+            }
+        }
+        if (failures) throw new GradleException("GameTest mismatch\n" + failures.join('\n'))
+    }
+}

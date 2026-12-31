@@ -30,12 +30,14 @@ public final class JoltVoxelColliderData implements VoxelColliderData {
     public final float frictionMultiplier;
     public final float volume;
     public final float restitution;
-    @Nullable public final BlockSubLevelCollisionCallback contactEvents;
+    @Nullable
+    public final BlockSubLevelCollisionCallback contactEvents;
 
     /**
      * The block state this data was built for; used to (re)build boxes lazily.
      */
-    @Nullable public final BlockState sourceState;
+    @Nullable
+    public final BlockState sourceState;
 
     /**
      * Zero-based registry handle assigned at {@link Registry#create} time.
@@ -61,6 +63,32 @@ public final class JoltVoxelColliderData implements VoxelColliderData {
         this.contactEvents = contactEvents;
         this.sourceState = sourceState;
         this.colliderHandle = colliderHandle;
+    }
+
+    /**
+     * Builds the shared shapes of every known entry. Used after bulk edits.
+     */
+    public static Vector3d boxCenter(final float[] box, final Vector3d dest) {
+        return dest.set((box[0] + box[3]) * 0.5, (box[1] + box[4]) * 0.5, (box[2] + box[5]) * 0.5);
+    }
+
+    /**
+     * Builds the shared shapes of every known entry. Used after bulk edits.
+     */
+    public static Vector3d boxCenter(final float minX, final float minY, final float minZ,
+                                     final float maxX, final float maxY, final float maxZ,
+                                     final Vector3d dest) {
+        return dest.set((minX + maxX) * 0.5, (minY + maxY) * 0.5, (minZ + maxZ) * 0.5);
+    }
+
+    public static Vector3d boxHalfExtent(final float[] box, final Vector3d dest) {
+        return dest.set((box[3] - box[0]) * 0.5, (box[4] - box[1]) * 0.5, (box[5] - box[2]) * 0.5);
+    }
+
+    public static Vector3d boxHalfExtent(final float minX, final float minY, final float minZ,
+                                         final float maxX, final float maxY, final float maxZ,
+                                         final Vector3d dest) {
+        return dest.set((maxX - minX) * 0.5, (maxY - minY) * 0.5, (maxZ - minZ) * 0.5);
     }
 
     public boolean needsSpecialContacts() {
@@ -192,32 +220,6 @@ public final class JoltVoxelColliderData implements VoxelColliderData {
             this.entries.clear();
             this.snapshot = new JoltVoxelColliderData[0];
         }
-    }
-
-    /**
-     * Builds the shared shapes of every known entry. Used after bulk edits.
-     */
-    public static Vector3d boxCenter(final float[] box, final Vector3d dest) {
-        return dest.set((box[0] + box[3]) * 0.5, (box[1] + box[4]) * 0.5, (box[2] + box[5]) * 0.5);
-    }
-
-    /**
-     * Builds the shared shapes of every known entry. Used after bulk edits.
-     */
-    public static Vector3d boxCenter(final float minX, final float minY, final float minZ,
-                                     final float maxX, final float maxY, final float maxZ,
-                                     final Vector3d dest) {
-        return dest.set((minX + maxX) * 0.5, (minY + maxY) * 0.5, (minZ + maxZ) * 0.5);
-    }
-
-    public static Vector3d boxHalfExtent(final float[] box, final Vector3d dest) {
-        return dest.set((box[3] - box[0]) * 0.5, (box[4] - box[1]) * 0.5, (box[5] - box[2]) * 0.5);
-    }
-
-    public static Vector3d boxHalfExtent(final float minX, final float minY, final float minZ,
-                                         final float maxX, final float maxY, final float maxZ,
-                                         final Vector3d dest) {
-        return dest.set((maxX - minX) * 0.5, (maxY - minY) * 0.5, (maxZ - minZ) * 0.5);
     }
 
     public static class VoxelBox {

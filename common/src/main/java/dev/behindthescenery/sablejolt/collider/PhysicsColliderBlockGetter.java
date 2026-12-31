@@ -21,7 +21,7 @@ import java.util.Objects;
 public final class PhysicsColliderBlockGetter implements BlockGetter {
 
     private static final BlockState AIR = Blocks.AIR.defaultBlockState();
-    private static final FluidState EMPTY =  Fluids.EMPTY.defaultFluidState();
+    private static final FluidState EMPTY = Fluids.EMPTY.defaultFluidState();
 
     private final BlockGetter level;
     private BlockState state;

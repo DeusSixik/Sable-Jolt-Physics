@@ -9,3 +9,4 @@
 /sable-rapier-module
 /common/.gradle
 *.log
+/logs

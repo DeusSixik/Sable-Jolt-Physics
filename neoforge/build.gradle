@@ -72,3 +72,5 @@ shadowJar {
 remapJar {
     input.set shadowJar.archiveFile
 }
+
+apply from: 'gametest.gradle'

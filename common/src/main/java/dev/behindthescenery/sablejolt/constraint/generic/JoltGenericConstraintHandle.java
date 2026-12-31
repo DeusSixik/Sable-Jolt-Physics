@@ -1,15 +1,10 @@
 package dev.behindthescenery.sablejolt.constraint.generic;
 
-import com.github.stephengold.joltjni.MotorSettings;
-import com.github.stephengold.joltjni.RVec3;
 import com.github.stephengold.joltjni.SixDofConstraint;
 import com.github.stephengold.joltjni.SixDofConstraintSettings;
-import com.github.stephengold.joltjni.SpringSettings;
 import com.github.stephengold.joltjni.Vec3;
-import com.github.stephengold.joltjni.enumerate.EAxis;
 import com.github.stephengold.joltjni.enumerate.EConstraintSpace;
-import com.github.stephengold.joltjni.enumerate.EMotorState;
-import com.github.stephengold.joltjni.enumerate.ESpringMode;
+import com.github.stephengold.joltjni.enumerate.ESwingType;
 import dev.behindthescenery.sablejolt.JoltPhysicsScene;
 import dev.behindthescenery.sablejolt.constraint.JoltConstraintHandle;
 import dev.behindthescenery.sablejolt.constraint.SixDofMotors;
@@ -18,9 +13,7 @@ import dev.ryanhcode.sable.api.physics.PhysicsPipelineBody;
 import dev.ryanhcode.sable.api.physics.constraint.ConstraintJointAxis;
 import dev.ryanhcode.sable.api.physics.constraint.GenericConstraintConfiguration;
 import dev.ryanhcode.sable.api.physics.constraint.GenericConstraintHandle;
-import net.minecraft.server.level.ServerLevel;
 import org.jetbrains.annotations.ApiStatus;
-import org.jetbrains.annotations.Contract;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.joml.Quaterniond;
@@ -29,230 +22,149 @@ import org.joml.Vector3dc;
 
 @ApiStatus.Internal
 public class JoltGenericConstraintHandle extends JoltConstraintHandle implements GenericConstraintHandle {
+    private final SixDofMotors motors = new SixDofMotors();
+    private final SixDofConstraintSettings settings = new SixDofConstraintSettings();
+    private final Quaterniond nextFrame1 = new Quaterniond();
 
-    private static final int FRAME_SIDE_FIRST = 0;
-    private static final int FRAME_SIDE_SECOND = 1;
+    private JoltGenericConstraintHandle(JoltPhysicsScene scene) {
+        super(scene);
+    }
 
-    /**
-     * Creates a jolt generic constraint handle
-     */
-    @Contract("_, _, _, _ -> new")
-    public static @NotNull JoltGenericConstraintHandle create(final JoltPhysicsScene scene, @Nullable final PhysicsPipelineBody bodyA, @Nullable final PhysicsPipelineBody bodyB, final GenericConstraintConfiguration config) {
-        final JoltPhysicsScene.SableBody sbA = bodyA == null ? null : scene.body(bodyA.getRuntimeId());
-        final JoltPhysicsScene.SableBody sbB = bodyB == null ? null : scene.body(bodyB.getRuntimeId());
-        if ((sbA == null && sbB == null) || !scene.canConstrain(bodyA, sbA) || !scene.canConstrain(bodyB, sbB)) {
-            return new JoltGenericConstraintHandle(scene, -1);
+    public static JoltGenericConstraintHandle create(final JoltPhysicsScene scene, @Nullable final PhysicsPipelineBody bodyA,
+                                                     @Nullable final PhysicsPipelineBody bodyB, final GenericConstraintConfiguration config) {
+        final var a = bodyA == null ? null : scene.body(bodyA.getRuntimeId());
+        final var b = bodyB == null ? null : scene.body(bodyB.getRuntimeId());
+        final var handle = new JoltGenericConstraintHandle(scene);
+        if ((a == null && b == null) || !scene.canConstrain(bodyA, a) || !scene.canConstrain(bodyB, b)) {
+            return handle;
         }
-
-        final int joltA = sbA != null ? sbA.joltId : scene.groundBodyId();
-        final int joltB = sbB != null ? sbB.joltId : scene.groundBodyId();
-
-        final double comAx = sbA != null ? sbA.centerOfMass.x : 0.0;
-        final double comAy = sbA != null ? sbA.centerOfMass.y : 0.0;
-        final double comAz = sbA != null ? sbA.centerOfMass.z : 0.0;
-        final double comBx = sbB != null ? sbB.centerOfMass.x : 0.0;
-        final double comBy = sbB != null ? sbB.centerOfMass.y : 0.0;
-        final double comBz = sbB != null ? sbB.centerOfMass.z : 0.0;
-
-        final SixDofConstraintSettings settings = new SixDofConstraintSettings();
-        settings.setSpace(EConstraintSpace.LocalToBodyCom);
-        settings.setPosition1(scene.toLocalAnchor(sbA, config.pos1().x(), config.pos1().y(), config.pos1().z()));
-        settings.setPosition2(scene.toLocalAnchor(sbB, config.pos2().x(), config.pos2().y(), config.pos2().z()));
-
-        final Quaterniondc rotA = config.orientation1();
-        final Quaterniondc rotB = config.orientation2();
-        settings.setAxisX1(JoltFixedConstraintHandle.rotate((float) rotA.x(), (float) rotA.y(), (float) rotA.z(), (float) rotA.w(), Vec3.sAxisX()));
-        settings.setAxisY1(JoltFixedConstraintHandle.rotate((float) rotA.x(), (float) rotA.y(), (float) rotA.z(), (float) rotA.w(), Vec3.sAxisY()));
-        settings.setAxisX2(JoltFixedConstraintHandle.rotate((float) rotB.x(), (float) rotB.y(), (float) rotB.z(), (float) rotB.w(), Vec3.sAxisX()));
-        settings.setAxisY2(JoltFixedConstraintHandle.rotate((float) rotB.x(), (float) rotB.y(), (float) rotB.z(), (float) rotB.w(), Vec3.sAxisY()));
-
-        for (final EAxis axis : SixDofMotors.AXES) {
-            if (axis == EAxis.Num) {
-                continue;
-            }
-            settings.makeFreeAxis(axis);
-        }
-        for (final ConstraintJointAxis locked : config.lockedAxes()) {
-            settings.makeFixedAxis(SixDofMotors.AXES[locked.ordinal()]);
-        }
-
-        final SixDofConstraint constraint = (SixDofConstraint) scene.createConstraint(settings, joltA, joltB);
 
         final var record = new JoltPhysicsScene.JointRecord();
-        record.joltIdA = joltA;
-        record.joltIdB = joltB;
-        record.constraint = constraint;
-        record.contactsEnabled = true;
-        record.fixedContacts = true;
-        record.genericSettings = settings;
-        final long id = scene.registerJoint(record);
-
-        final JoltGenericConstraintHandle handle = new JoltGenericConstraintHandle(scene, id);
-        handle.frameA = config.pos1();
-        handle.frameB = config.pos2();
-        handle.rotA = new Quaterniond(rotA);
-        handle.rotB = new Quaterniond(rotB);
-        handle.sbA = sbA;
-        handle.sbB = sbB;
-        handle.joltA = joltA;
-        handle.joltB = joltB;
+        record.joltIdA = a == null ? scene.groundBodyId() : a.joltId;
+        record.joltIdB = b == null ? scene.groundBodyId() : b.joltId;
+        record.genericSettings = handle.settings;
+        handle.settings.setSpace(EConstraintSpace.LocalToBodyCom);
+        handle.settings.setConstraintPriority(1);
+        handle.settings.setSwingType(ESwingType.Pyramid);
+        handle.frame(true, a, config.pos1(), config.orientation1());
+        handle.frame(false, b, config.pos2(), config.orientation2());
+        handle.localFrame1 = new Quaterniond(handle.nextFrame1);
+        for (var axis : config.lockedAxes()) {
+            handle.lockedMask |= 1 << axis.ordinal();
+            handle.settings.makeFixedAxis(axis.ordinal());
+        }
+        record.constraint = scene.createConstraint(handle.settings, record.joltIdA, record.joltIdB);
+        handle.updateIterations(record);
+        handle.attach(scene.registerJoint(record));
         return handle;
     }
 
-    private Vector3dc frameA;
-    private Vector3dc frameB;
-    private Quaterniond rotA;
-    private Quaterniond rotB;
-    private JoltPhysicsScene.SableBody sbA;
-    private JoltPhysicsScene.SableBody sbB;
-    private int joltA;
-    private int joltB;
-    private final SixDofMotors.MotorParams[] motors = new SixDofMotors.MotorParams[SixDofMotors.AXIS_COUNT];
-    private com.github.stephengold.joltjni.SixDofConstraintSettings ownSettings;
-
-    private JoltGenericConstraintHandle(final JoltPhysicsScene scene, final long handle) {
-        super(scene);
-        this.attach(handle);
-    }
-
-    @Override
-    public void setFrame1(final Vector3dc localPosition, final Quaterniondc localOrientation) {
-        this.assertValid();
-        this.frameA = localPosition;
-        this.rotA = new Quaterniond(localOrientation);
-        this.rebuild();
-    }
-
-    @Override
-    public void setFrame2(final Vector3dc localPosition, final Quaterniondc localOrientation) {
-        this.assertValid();
-        this.frameB = localPosition;
-        this.rotB = new Quaterniond(localOrientation);
-        this.rebuild();
-    }
-
-    /**
-     * Adds / sets an axis limit on this constraint
-     */
-    @Override
-    public void setLimit(final ConstraintJointAxis axis, final double min, final double max) {
-        this.assertValid();
-        final JoltPhysicsScene.JointRecord record = this.record();
-        if (record == null || !(record.constraint instanceof final SixDofConstraint constraint)) {
-            return;
-        }
-        record.limits[axis.ordinal()][0] = min;
-        record.limits[axis.ordinal()][1] = max;
-        this.applyLimits(constraint, axis.ordinal(), min, max);
-    }
-
-    private static void applyLimits(final SixDofConstraint constraint, final int axisOrdinal, final double min, final double max) {
-        final EAxis axis = SixDofMotors.AXES[axisOrdinal];
-        if (axis.ordinal() < 3) {
-            final Vec3 minV = constraint.getTranslationLimitsMin();
-            final Vec3 maxV = constraint.getTranslationLimitsMax();
-            final float[] minArr = {minV.getX(), minV.getY(), minV.getZ()};
-            final float[] maxArr = {maxV.getX(), maxV.getY(), maxV.getZ()};
-            minArr[axisOrdinal] = (float) min;
-            maxArr[axisOrdinal] = (float) max;
-            constraint.setTranslationLimits(new Vec3(minArr[0], minArr[1], minArr[2]), new Vec3(maxArr[0], maxArr[1], maxArr[2]));
+    private void frame(boolean first, @Nullable JoltPhysicsScene.SableBody body, Vector3dc pos, Quaterniondc q) {
+        var anchor = scene.toLocalAnchor(body, pos.x(), pos.y(), pos.z());
+        var x = JoltFixedConstraintHandle.rotate((float) q.x(), (float) q.y(), (float) q.z(), (float) q.w(), Vec3.sAxisX());
+        var y = JoltFixedConstraintHandle.rotate((float) q.x(), (float) q.y(), (float) q.z(), (float) q.w(), Vec3.sAxisY());
+        if (first) {
+            nextFrame1.set(q);
+            settings.setPosition1(anchor);
+            settings.setAxisX1(x);
+            settings.setAxisY1(y);
         } else {
-            final int i = axisOrdinal - 3;
-            final Vec3 minV = constraint.getRotationLimitsMin();
-            final Vec3 maxV = constraint.getRotationLimitsMax();
-            final float[] minArr = {minV.getX(), minV.getY(), minV.getZ()};
-            final float[] maxArr = {maxV.getX(), maxV.getY(), maxV.getZ()};
-            minArr[i] = (float) min;
-            maxArr[i] = (float) max;
-            constraint.setRotationLimits(new Vec3(minArr[0], minArr[1], minArr[2]), new Vec3(maxArr[0], maxArr[1], maxArr[2]));
+            settings.setPosition2(anchor);
+            settings.setAxisX2(x);
+            settings.setAxisY2(y);
         }
-    }
-
-    /**
-     * Locks the given constraint axes on this constraint
-     */
-    @Override
-    public void lockAxes(final ConstraintJointAxis @NotNull... axes) {
-        this.assertValid();
-        final JoltPhysicsScene.JointRecord record = this.record();
-        if (record == null || !(record.constraint instanceof final SixDofConstraint constraint)) {
-            return;
-        }
-
-        for (final ConstraintJointAxis axis : axes) {
-            record.locked[axis.ordinal()] = true;
-            // a locked axis is a limited axis with min == max == 0
-            this.applyLimits(constraint, axis.ordinal(), 0.0, 0.0);
-        }
-    }
-
-    /**
-     * Rebuilds the constraint with the current frames (Jolt does not support frame mutation at runtime).
-     */
-    private void rebuild() {
-        final JoltPhysicsScene.JointRecord record = this.record();
-        if (record == null) {
-            return;
-        }
-
-        final double comAx = this.sbA != null ? this.sbA.centerOfMass.x : 0.0;
-        final double comAy = this.sbA != null ? this.sbA.centerOfMass.y : 0.0;
-        final double comAz = this.sbA != null ? this.sbA.centerOfMass.z : 0.0;
-        final double comBx = this.sbB != null ? this.sbB.centerOfMass.x : 0.0;
-        final double comBy = this.sbB != null ? this.sbB.centerOfMass.y : 0.0;
-        final double comBz = this.sbB != null ? this.sbB.centerOfMass.z : 0.0;
-
-        final SixDofConstraintSettings settings = new SixDofConstraintSettings();
-        settings.setSpace(EConstraintSpace.LocalToBodyCom);
-        settings.setPosition1(this.scene.toLocalAnchor(this.sbA, this.frameA.x(), this.frameA.y(), this.frameA.z()));
-        settings.setPosition2(this.scene.toLocalAnchor(this.sbB, this.frameB.x(), this.frameB.y(), this.frameB.z()));
-
-        settings.setAxisX1(JoltFixedConstraintHandle.rotate((float) this.rotA.x, (float) this.rotA.y, (float) this.rotA.z, (float) this.rotA.w, Vec3.sAxisX()));
-        settings.setAxisY1(JoltFixedConstraintHandle.rotate((float) this.rotA.x, (float) this.rotA.y, (float) this.rotA.z, (float) this.rotA.w, Vec3.sAxisY()));
-        settings.setAxisX2(JoltFixedConstraintHandle.rotate((float) this.rotB.x, (float) this.rotB.y, (float) this.rotB.z, (float) this.rotB.w, Vec3.sAxisX()));
-        settings.setAxisY2(JoltFixedConstraintHandle.rotate((float) this.rotB.x, (float) this.rotB.y, (float) this.rotB.z, (float) this.rotB.w, Vec3.sAxisY()));
-
-        for (int i = 0; i < 6; i++) {
-            if (record.locked[i] || (record.limits[i][0] == 0.0 && record.limits[i][1] == 0.0 && isLockedDefault(i))) {
-                settings.makeFixedAxis(SixDofMotors.AXES[i]);
-            } else {
-                settings.makeFreeAxis(SixDofMotors.AXES[i]);
-            }
-        }
-
-        this.scene.removeConstraint(record.constraint);
-        final SixDofConstraint constraint = (SixDofConstraint) this.scene.createConstraint(settings, this.joltA, this.joltB);
-        record.constraint = constraint;
-        record.genericSettings = settings;
-        this.ownSettings = settings;
-
-        for (int i = 0; i < 6; i++) {
-            if (record.limits[i][1] > record.limits[i][0] && !record.locked[i]) {
-                applyLimits(constraint, i, record.limits[i][0], record.limits[i][1]);
-            } else if (record.locked[i]) {
-                applyLimits(constraint, i, 0.0, 0.0);
-            }
-        }
-
-        for (int i = 0; i < 6; i++) {
-            if (this.motors[i] != null) {
-                SixDofMotors.applyMotor(constraint, this.ownSettings, i, this.motors, this.scene, record.joltIdA, record.joltIdB, this.rotA);
-            }
-        }
-    }
-
-    private static boolean isLockedDefault(final int axis) {
-        return false;
     }
 
     @Override
-    protected void setMotorImpl(final int axisOrdinal, final double target, final double stiffness, final double damping, final boolean hasForceLimit, final double maxForce) {
-        final JoltPhysicsScene.JointRecord record = this.record();
-        if (record == null || !(record.constraint instanceof final SixDofConstraint constraint)) {
-            return;
-        }
+    public void setFrame1(Vector3dc position, Quaterniondc orientation) {
+        updateFrame(true, position, orientation);
+    }
 
-        this.motors[axisOrdinal] = new SixDofMotors.MotorParams(target, stiffness, damping, hasForceLimit, maxForce);
-        SixDofMotors.applyMotor(constraint, this.ownSettings, axisOrdinal, this.motors, this.scene, record.joltIdA, record.joltIdB, this.rotA);
+    @Override
+    public void setFrame2(Vector3dc position, Quaterniondc orientation) {
+        updateFrame(false, position, orientation);
+    }
+
+    private void updateFrame(boolean first, Vector3dc position, Quaterniondc orientation) {
+        assertValid();
+        final var record = record();
+        frame(first, scene.bodyByJoltId(first ? record.joltIdA : record.joltIdB), position, orientation);
+        // RailGlue updates both frames and may read the last reaction before
+        // the next solve. Retain the old joint and its axes until then.
+        scene.queueFrameChange(this);
+    }
+
+    public void applyFrames() {
+        final var record = record();
+        if (record == null) return;
+        // Keep the same settings, including explicit [0, 0] limits and COM shifts.
+        final var replacement = (SixDofConstraint) scene.createConstraint(settings, record.joltIdA, record.joltIdB);
+        scene.removeConstraint(record.constraint);
+        record.constraint = replacement;
+        updateIterations(record);
+        localFrame1.set(nextFrame1);
+        motors.restore(replacement);
+    }
+
+    @Override
+    public void setLimit(ConstraintJointAxis axis, double min, double max) {
+        assertValid();
+        final int i = axis.ordinal();
+        if ((lockedMask & (1 << i)) == 0) {
+            settings.setLimitedAxis(i, (float) min, (float) max);
+            updateLimits(i, (float) min, (float) max);
+        }
+    }
+
+    @Override
+    public void lockAxes(ConstraintJointAxis @NotNull ... axes) {
+        assertValid();
+        for (var axis : axes) {
+            int i = axis.ordinal();
+            lockedMask |= 1 << i;
+            settings.makeFixedAxis(i);
+            updateLimits(i, 0, 0);
+        }
+        updateIterations(record());
+    }
+
+    private void updateIterations(JoltPhysicsScene.JointRecord record) {
+        // Off-centre supports couple angular and linear constraints. Splitting
+        // the iteration count across steps under-solves that coupled system.
+        if ((lockedMask & 7) != 0 && (lockedMask & 56) != 0) {
+            scene.useFullSolverIterations(record);
+        }
+    }
+
+    private void updateLimits(int i, float min, float max) {
+        final var constraint = (SixDofConstraint) record().constraint;
+        final boolean linear = i < 3;
+        final Vec3 lower = linear ? constraint.getTranslationLimitsMin() : constraint.getRotationLimitsMin();
+        final Vec3 upper = linear ? constraint.getTranslationLimitsMax() : constraint.getRotationLimitsMax();
+        switch (i % 3) {
+            case 0 -> {
+                lower.setX(min);
+                upper.setX(max);
+            }
+            case 1 -> {
+                lower.setY(min);
+                upper.setY(max);
+            }
+            case 2 -> {
+                lower.setZ(min);
+                upper.setZ(max);
+            }
+        }
+        if (linear) constraint.setTranslationLimits(lower, upper);
+        else constraint.setRotationLimits(lower, upper);
+        motors.restore(constraint);
+    }
+
+    @Override
+    protected void setMotorImpl(int axis, double target, double stiffness, double damping, boolean limited, double maxForce) {
+        final var record = record();
+        if (record != null && record.constraint instanceof SixDofConstraint constraint) {
+            motors.set(constraint, axis, target, stiffness, damping, limited, maxForce);
+        }
     }
 }

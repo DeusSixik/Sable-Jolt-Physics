@@ -22,13 +22,10 @@ import java.util.Properties;
  */
 @ApiStatus.Internal
 public final class SableJoltConfig {
-    public enum Backend {
-        JOLT,
-        RAPIER
-    }
-
     private static final String FILE_NAME = "sable_jolt_physics.properties";
-
+    private static final java.util.List<String> KEYS = java.util.List.of(
+            "backend", "rapier_compatible_physics", "max_bodies", "max_body_pairs",
+            "max_contact_constraints", "physics_threads");
     private static volatile SableJoltConfig instance;
 
     /**
@@ -113,44 +110,6 @@ public final class SableJoltConfig {
         return config;
     }
 
-    private static final java.util.List<String> KEYS = java.util.List.of(
-            "backend", "rapier_compatible_physics", "max_bodies", "max_body_pairs",
-            "max_contact_constraints", "physics_threads");
-
-    private String render() {
-        return """
-                # Sable Jolt Physics configuration.
-                # Changes apply the next time a world is loaded.
-
-                # Physics engine used for Sable sub-levels: jolt or rapier.
-                # Sable saves sub-levels (blocks, position, rotation, velocity) in an engine-independent
-                # format, so you can switch in both directions without losing contraptions. Before removing
-                # this addon, set this to rapier and load the world once to verify everything.
-                backend=%s
-
-                # Make the Jolt engine reproduce Sable's Rapier behavior where it matters for builds:
-                # buoyancy, contact friction, sleeping, motor response and no speed limit on large bodies.
-                # Recommended for worlds with builds made before this addon was installed.
-                rapier_compatible_physics=%s
-
-                # Capacity of the physics world of each dimension. Terrain near sub-levels uses one body per
-                # 16x16x16 section. The log warns when a limit is reached; raise the reported value then.
-                # Higher values use more memory per dimension.
-                max_bodies=%d
-                max_body_pairs=%d
-                max_contact_constraints=%d
-
-                # Native physics worker threads shared by all dimensions (0 = automatic).
-                physics_threads=%d
-                """.formatted(
-                this.backend.name().toLowerCase(Locale.ROOT),
-                this.rapierCompatiblePhysics,
-                this.maxBodies,
-                this.maxBodyPairs,
-                this.maxContactConstraints,
-                this.physicsThreads);
-    }
-
     private static Backend parseBackend(final String value) {
         if (value == null || value.isBlank()) {
             return Backend.JOLT;
@@ -186,5 +145,44 @@ public final class SableJoltConfig {
         } catch (final NumberFormatException e) {
             return def;
         }
+    }
+
+    private String render() {
+        return """
+                # Sable Jolt Physics configuration.
+                # Changes apply the next time a world is loaded.
+                
+                # Physics engine used for Sable sub-levels: jolt or rapier.
+                # Sable saves sub-levels (blocks, position, rotation, velocity) in an engine-independent
+                # format, so you can switch in both directions without losing contraptions. Before removing
+                # this addon, set this to rapier and load the world once to verify everything.
+                backend=%s
+                
+                # Make the Jolt engine reproduce Sable's Rapier behavior where it matters for builds:
+                # buoyancy, contact friction, sleeping, motor response and no speed limit on large bodies.
+                # Recommended for worlds with builds made before this addon was installed.
+                rapier_compatible_physics=%s
+                
+                # Capacity of the physics world of each dimension. Terrain near sub-levels uses one body per
+                # 16x16x16 section. The log warns when a limit is reached; raise the reported value then.
+                # Higher values use more memory per dimension.
+                max_bodies=%d
+                max_body_pairs=%d
+                max_contact_constraints=%d
+                
+                # Native physics worker threads shared by all dimensions (0 = automatic).
+                physics_threads=%d
+                """.formatted(
+                this.backend.name().toLowerCase(Locale.ROOT),
+                this.rapierCompatiblePhysics,
+                this.maxBodies,
+                this.maxBodyPairs,
+                this.maxContactConstraints,
+                this.physicsThreads);
+    }
+
+    public enum Backend {
+        JOLT,
+        RAPIER
     }
 }
