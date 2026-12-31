@@ -1,10 +1,6 @@
 package dev.behindthescenery.sablejolt.constraint.rotary;
 
-import com.github.stephengold.joltjni.HingeConstraint;
-import com.github.stephengold.joltjni.HingeConstraintSettings;
-import com.github.stephengold.joltjni.MotorSettings;
-import com.github.stephengold.joltjni.SpringSettings;
-import com.github.stephengold.joltjni.Vec3;
+import com.github.stephengold.joltjni.*;
 import com.github.stephengold.joltjni.enumerate.EMotorState;
 import com.github.stephengold.joltjni.enumerate.ESpringMode;
 import dev.behindthescenery.sablejolt.JoltPhysicsScene;
@@ -14,9 +10,16 @@ import dev.ryanhcode.sable.api.physics.constraint.RotaryConstraintConfiguration;
 import dev.ryanhcode.sable.api.physics.constraint.RotaryConstraintHandle;
 import org.jetbrains.annotations.ApiStatus;
 import org.jetbrains.annotations.Nullable;
+import org.joml.Matrix3d;
+import org.joml.Quaterniond;
 
 @ApiStatus.Internal
 public class JoltRotaryConstraintHandle extends JoltConstraintHandle implements RotaryConstraintHandle {
+
+    private JoltRotaryConstraintHandle(final JoltPhysicsScene scene, final long handle) {
+        super(scene);
+        this.attach(handle);
+    }
 
     public static JoltRotaryConstraintHandle create(final JoltPhysicsScene scene, @Nullable final PhysicsPipelineBody bodyA, @Nullable final PhysicsPipelineBody bodyB, final RotaryConstraintConfiguration config) {
         final JoltPhysicsScene.SableBody sbA = bodyA == null ? null : scene.body(bodyA.getRuntimeId());
@@ -51,15 +54,16 @@ public class JoltRotaryConstraintHandle extends JoltConstraintHandle implements 
         record.joltIdB = joltB;
         record.constraint = constraint;
         record.contactsEnabled = true;
-        record.fixedContacts = false;
         final long id = scene.registerJoint(record);
 
-        return new JoltRotaryConstraintHandle(scene, id);
-    }
-
-    private JoltRotaryConstraintHandle(final JoltPhysicsScene scene, final long handle) {
-        super(scene);
-        this.attach(handle);
+        final var handle = new JoltRotaryConstraintHandle(scene, id);
+        handle.lockedMask = 0b110111;
+        final Vec3 x = settings.getHingeAxis1();
+        final Vec3 y = settings.getNormalAxis1();
+        final Vec3 z = x.cross(y);
+        handle.localFrame1 = new Quaterniond().setFromNormalized(new Matrix3d(
+                x.getX(), x.getY(), x.getZ(), y.getX(), y.getY(), y.getZ(), z.getX(), z.getY(), z.getZ()));
+        return handle;
     }
 
     private static Vec3 normalize(final float vx, final float vy, final float vz, final float length) {
@@ -70,13 +74,11 @@ public class JoltRotaryConstraintHandle extends JoltConstraintHandle implements 
     }
 
     private static Vec3 perpendicular(final Vec3 axis) {
-        final float ax = Math.abs(axis.getX());
-        final Vec3 other = ax < 0.9f ? new Vec3(1.0f, 0.0f, 0.0f) : new Vec3(0.0f, 0.0f, 1.0f);
-        final float x = axis.getY() * other.getZ() - axis.getZ() * other.getY();
-        final float y = axis.getZ() * other.getX() - axis.getX() * other.getZ();
-        final float z = axis.getX() * other.getY() - axis.getY() * other.getX();
-
-        return normalize(x, y, z, (float) Math.sqrt(x * x + y * y + z * z));
+        // Same orthonormal basis as Rapier's local_axis (Duff et al.).
+        final float x = axis.getX(), y = axis.getY(), z = axis.getZ();
+        final float sign = Math.copySign(1f, z);
+        final float a = -1f / (sign + z);
+        return new Vec3(1 + sign * x * x * a, sign * x * y * a, -sign * x);
     }
 
     @Override
@@ -91,24 +93,11 @@ public class JoltRotaryConstraintHandle extends JoltConstraintHandle implements 
         final MotorSettings motor = hinge.getMotorSettings();
         final SpringSettings spring = motor.getSpringSettings();
         if (this.scene.isRapierCompatible()) {
-            // Rapier's position motor is acceleration based: stiffness (1/s^2) and
-            // damping (1/s) are scaled by the joint's effective inertia, so the
-            // response is the same for light and heavy parts. Jolt expresses that
-            // as a spring frequency and damping ratio.
-            if (stiffness > 1.0e-9) {
-                final double omega = Math.sqrt(stiffness);
-                spring.setMode(ESpringMode.FrequencyAndDamping);
-                spring.setFrequency((float) (omega / (2.0 * Math.PI)));
-                spring.setDamping((float) (Math.max(0.0, damping) / (2.0 * omega)));
-                hinge.setMotorState(EMotorState.Position);
-                hinge.setTargetAngle((float) target);
-            } else if (damping > 0.0) {
-                // Pure damper: brake the relative rotation.
-                hinge.setMotorState(EMotorState.Velocity);
-                hinge.setTargetAngularVelocity(0.0f);
-            } else {
-                hinge.setMotorState(EMotorState.Off);
-            }
+            spring.setMode(ESpringMode.MassNormalizedStiffnessAndDamping);
+            spring.setStiffness((float) Math.max(0, stiffness));
+            spring.setDamping((float) Math.max(0, damping));
+            hinge.setTargetAngle((float) target);
+            hinge.setMotorState(stiffness > 0 || damping > 0 ? EMotorState.PositionAndVelocity : EMotorState.Off);
         } else {
             hinge.setMotorState(EMotorState.Position);
             spring.setMode(ESpringMode.StiffnessAndDamping);

@@ -14,6 +14,11 @@ public final class JoltBoxHandle implements BoxHandle {
     private final int id;
     private final JoltPhysicsScene.PoseCache cache = new JoltPhysicsScene.PoseCache();
 
+    private JoltBoxHandle(final JoltPhysicsScene scene, final int id) {
+        this.scene = scene;
+        this.id = id;
+    }
+
     public static JoltBoxHandle create(final JoltPhysicsScene scene, final Pose3dc pose, final Vector3dc halfExtents, final double mass) {
         final Vector3dc pos = pose.position();
         final Quaterniondc rot = pose.orientation();
@@ -21,11 +26,6 @@ public final class JoltBoxHandle implements BoxHandle {
         final int id = scene.nextRuntimeId();
         scene.createBox(id, mass, halfExtents.x(), halfExtents.y(), halfExtents.z(), pos, rot);
         return new JoltBoxHandle(scene, id);
-    }
-
-    private JoltBoxHandle(final JoltPhysicsScene scene, final int id) {
-        this.scene = scene;
-        this.id = id;
     }
 
     /**

@@ -1,20 +1,15 @@
 package dev.behindthescenery.sablejolt;
 
 import com.github.stephengold.joltjni.*;
-import com.github.stephengold.joltjni.enumerate.EActivation;
-import com.github.stephengold.joltjni.enumerate.EMotionQuality;
-import com.github.stephengold.joltjni.enumerate.EMotionType;
-import com.github.stephengold.joltjni.enumerate.EOverrideMassProperties;
-import com.github.stephengold.joltjni.enumerate.EPhysicsUpdateError;
-import com.github.stephengold.joltjni.enumerate.ESpringMode;
+import com.github.stephengold.joltjni.enumerate.*;
 import com.github.stephengold.joltjni.readonly.ConstBodyIdArray;
 import com.github.stephengold.joltjni.readonly.ConstShape;
 import dev.behindthescenery.sablejolt.collider.JoltVoxelColliderBakery;
 import dev.behindthescenery.sablejolt.collider.JoltVoxelColliderData;
+import dev.behindthescenery.sablejolt.constraint.generic.JoltGenericConstraintHandle;
 import dev.ryanhcode.sable.Sable;
 import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.ints.IntArrayList;
-import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
 import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongArrayList;
@@ -32,7 +27,9 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.DoubleBuffer;
 import java.nio.FloatBuffer;
-import java.util.*;
+import java.util.Arrays;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -56,7 +53,7 @@ public final class JoltPhysicsScene {
     public static final int LAYER_ROPE = 2;
     /**
      * Moving bodies whose contacts are forwarded to the Java contact listener:
-     * bodies with special blocks or mounted contraptions, dragged bodies and
+     * bodies with special blocks or mounted contraptions, filtered pairs and
      * bodies fast enough for an impact report. Collides exactly like
      * {@link #LAYER_MOVING}; the split only saves Java upcalls, which cost
      * ~80% of a step when thousands of bodies move.
@@ -119,7 +116,46 @@ public final class JoltPhysicsScene {
     private static final int CPU_COUNT = Runtime.getRuntime().availableProcessors();
 
     // region Shared native resources
+    private static final ThreadLocal<BoxKey> BOX_KEY = ThreadLocal.withInitial(BoxKey::new);
+    private static final int MULTITHREAD_BODY_THRESHOLD = 24;
+    /**
+     * A body with at least this many compound leaves makes the native narrow
+     * phase dominate the step; such scenes use the multithreaded job system
+     * regardless of the body count.
+     */
+    private static final int HEAVY_BODY_CHILDREN = 2048;
+    /**
+     * Jolt buoyancy iterates the body's blocks per substep; above this count the
+     * loop is subsampled (with volume compensation) so a 30k-block body costs
+     * the same as a 4k-block one.
+     */
+    private static final int BUOYANCY_MAX_CHILDREN = 4096;
+    private static final BodySection[] NO_SECTIONS = new BodySection[0];
 
+    // endregion
+    private static final SableBody[] NO_BODIES = new SableBody[0];
+    private static final Child[] NO_CHILDREN = new Child[0];
+    private static final int[] NO_INTS = new int[0];
+    private static final float[] NO_FLOATS = new float[0];
+    /**
+     * Shared identity rotation for compound {@code addShape} calls. The Jolt
+     * wrappers read the components immediately and never retain the reference,
+     * so one instance serves all threads; {@code Quat.sIdentity()} would
+     * allocate a new object per leaf (thousands per rebuild).
+     */
+    private static final Quat IDENTITY_QUAT = new Quat(0.0f, 0.0f, 0.0f, 1.0f);
+    private static final ThreadLocal<SectionScratch> SECTION_SCRATCH =
+            ThreadLocal.withInitial(SectionScratch::new);
+    /**
+     * Per-thread cache of native body addresses to Java wrappers for the contact
+     * listener. A {@code Body} wrapper is stateless (every method re-reads through
+     * the stored address) and the native address is stable for the body's lifetime,
+     * so the cache is exact; each fresh wrapper otherwise costs 3 heap objects
+     * per contact callback. Manifold/settings addresses are callback-scoped
+     * temporaries and must NOT be cached.
+     */
+    private static final ThreadLocal<it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<Body>> BODY_WRAPPER_CACHE =
+            ThreadLocal.withInitial(it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap::new);
     /**
      * One native job system for every dimension: per-scene pools multiplied
      * native threads by the dimension count and were never shut down.
@@ -127,41 +163,18 @@ public final class JoltPhysicsScene {
     private static JobSystem sharedJobSystem;
     private static ExecutorService sharedWorkers;
     private static int sharedWorkerCount = 1;
-
-    private static synchronized JobSystem sharedJobSystem(final int configuredThreads) {
-        if (sharedJobSystem == null) {
-            final int threads = configuredThreads > 0 ? configuredThreads : Math.max(1, CPU_COUNT - 1);
-            // Extra barriers so dimensions ticked in parallel by other mods never starve.
-            sharedJobSystem = new JobSystemThreadPool(Jolt.cMaxPhysicsJobs, Jolt.cMaxPhysicsBarriers * 2, threads);
-        }
-        return sharedJobSystem;
-    }
-
-    private static synchronized ExecutorService sharedWorkers() {
-        if (sharedWorkers == null) {
-            sharedWorkerCount = Math.max(1, CPU_COUNT - 2);
-            final AtomicInteger counter = new AtomicInteger();
-            sharedWorkers = Executors.newFixedThreadPool(sharedWorkerCount, r -> {
-                final Thread t = new Thread(r, "sable-jolt-worker-" + counter.incrementAndGet());
-                t.setDaemon(true);
-                return t;
-            });
-        }
-        return sharedWorkers;
-    }
-
-    // endregion
-
+    public final JoltVoxelColliderData.Registry colliderRegistry = new JoltVoxelColliderData.Registry();
+    final double gravityX;
+    final double gravityY;
+    final double gravityZ;
+    final double universalDrag;
     private final SableJoltConfig config;
-
     /**
      * Rapier-compatible behavior (see {@link SableJoltConfig#rapierCompatiblePhysics}).
      */
     private final boolean rapierMode;
-
     private final PhysicsSystem system;
     private final BodyInterface bi;
-
     /**
      * Shared BoxShapes keyed by half extents. Terrain slabs repeat the same few
      * sizes across thousands of sections and rope points repeat one size per
@@ -169,82 +182,6 @@ public final class JoltPhysicsScene {
      * instance per size replaces one instance per slab (native memory saver).
      */
     private final Object2ObjectOpenHashMap<BoxKey, BoxShape> sharedBoxShapes = new Object2ObjectOpenHashMap<>();
-
-    private static final class BoxKey {
-        private float hx;
-        private float hy;
-        private float hz;
-
-        private BoxKey() {
-            this(0, 0, 0);
-        }
-
-        private BoxKey(final float hx, final float hy, final float hz) {
-            this.hx = hx;
-            this.hy = hy;
-            this.hz = hz;
-        }
-
-        private BoxKey set(final float hx, final float hy, final float hz) {
-            this.hx = hx;
-            this.hy = hy;
-            this.hz = hz;
-            return this;
-        }
-
-        @Override
-        public boolean equals(final Object obj) {
-            if (obj == this) return true;
-            if (!(obj instanceof final BoxKey that)) return false;
-            return this.hx == that.hx &&
-                    this.hy == that.hy &&
-                    this.hz == that.hz;
-        }
-
-        @Override
-        public int hashCode() {
-            int result = Float.floatToRawIntBits(this.hx);
-            result = 31 * result + Float.floatToRawIntBits(this.hy);
-            result = 31 * result + Float.floatToRawIntBits(this.hz);
-            return result;
-        }
-
-        @Override
-        public String toString() {
-            return "BoxKey[hx=" + this.hx + ", hy=" + this.hy + ", hz=" + this.hz + ']';
-        }
-    }
-
-    private static final ThreadLocal<BoxKey> BOX_KEY = ThreadLocal.withInitial(BoxKey::new);
-
-    private BoxShape sharedBoxShape(final float hx, final float hy, final float hz) {
-        // Fast path: probe with a reusable ThreadLocal key (no allocation on hit;
-        // hits dominate — terrain slabs repeat a handful of sizes). The probe is
-        // never stored: on miss a dedicated immutable copy becomes the map key,
-        // so later set() calls cannot corrupt the stored hash.
-        final BoxKey probe = BOX_KEY.get().set(hx, hy, hz);
-        final BoxShape existing = this.sharedBoxShapes.get(probe);
-        if (existing != null) {
-            return existing;
-        }
-        final BoxShape created = newBoxShape(hx, hy, hz, 0.02f);
-        final BoxShape raced = this.sharedBoxShapes.putIfAbsent(new BoxKey(hx, hy, hz), created);
-        return raced != null ? raced : created;
-    }
-
-    /**
-     * Creates a box shape whose convex radius never exceeds its smallest half
-     * extent (Jolt only asserts this in debug builds; a larger radius turns
-     * the support function inside out and produces garbage contacts).
-     */
-    public static BoxShape newBoxShape(final float hx, final float hy, final float hz, final float convexRadius) {
-        final float ex = Math.max(hx, 1.0e-4f);
-        final float ey = Math.max(hy, 1.0e-4f);
-        final float ez = Math.max(hz, 1.0e-4f);
-        final float radius = Math.min(convexRadius, 0.5f * Math.min(ex, Math.min(ey, ez)));
-        return new BoxShape(ex, ey, ez, radius);
-    }
-
     /**
      * Reused {@code MassProperties}/{@code Mat44} for {@link #setMassProperties}
      * (server thread only): avoids a native allocation pair per body per tick.
@@ -255,111 +192,14 @@ public final class JoltPhysicsScene {
             0f, 0f, 0f, 0f,
             0f, 0f, 0f, 0f,
             0f, 0f, 0f, 1f);
-
     /**
      * Lock-free batch reads for the snapshot (nothing else touches bodies
      * between steps).
      */
     private final BatchBodyInterface batchNoLock;
-    private BodyIdArray snapshotIds;
-    private long snapshotGen = 1;
-
-    /**
-     * Bodies currently dragged by the creative grip (physics staff): gravity is
-     * switched off so weight can neither pull nor tip the body over, while the
-     * body stays dynamic — contacts still resolve, so it cannot be pushed
-     * through the terrain.
-     */
-    private final IntOpenHashSet creativeDragBodies = new IntOpenHashSet();
-    /**
-     * Dragged bodies whose handle was removed; gravity is restored at the next
-     * step start. Deferred because the staff recreates its constraint every
-     * tick — an immediate restore would flap every tick.
-     */
-    private final IntOpenHashSet creativeRestorePending = new IntOpenHashSet();
-
-    /**
-     * Starts (or confirms) the creative drag of a body. Idempotent per grab.
-     */
-    public void beginCreativeDrag(final int joltId) {
-        this.creativeRestorePending.remove(joltId);
-        if (this.creativeDragBodies.add(joltId)) {
-            final SableBody sb = this.bodiesByJoltId.get(joltId);
-            if (sb != null && sb.body != null) {
-                final var motion = sb.body.getMotionProperties();
-                if (motion != null) {
-                    motion.setGravityFactor(0.0f);
-                }
-                // The push-out needs every contact of the dragged body.
-                this.setBodyLayer(sb, LAYER_MOVING_REPORT);
-            }
-        }
-    }
-
-    /**
-     * Marks the end of a creative drag; gravity is restored in
-     * {@link #flushCreativeRestore} at the next step start.
-     */
-    public void endCreativeDrag(final int joltId) {
-        if (this.creativeDragBodies.contains(joltId)) {
-            this.creativeRestorePending.add(joltId);
-        }
-    }
-
-    public boolean isCreativeDrag(final int joltId) {
-        return this.creativeDragBodies.contains(joltId);
-    }
-
-    private void flushCreativeRestore() {
-        if (this.creativeRestorePending.isEmpty()) {
-            return;
-        }
-        for (final int joltId : this.creativeRestorePending) {
-            this.creativeDragBodies.remove(joltId);
-            try {
-                final SableBody sb = this.bodiesByJoltId.get(joltId);
-                if (sb != null && sb.body != null) {
-                    final var motion = sb.body.getMotionProperties();
-                    if (motion != null) {
-                        motion.setGravityFactor(1.0f);
-                    }
-                }
-            } catch (final Throwable ignored) {
-                // body may be gone already
-            }
-        }
-        this.creativeRestorePending.clear();
-    }
-
-    private DoubleBuffer snapshotPos;
-    private FloatBuffer snapshotRot;
-    private FloatBuffer snapshotLin;
-    private FloatBuffer snapshotAng;
-    private ByteBuffer snapshotActive;
-
-    public BodyInterface getBodyInterface() {
-        return this.bi;
-    }
-
     private final TempAllocator tempAllocator;
     private final JobSystem jobSystem;
     private final JobSystem singleThreadJobSystem;
-    private static final int MULTITHREAD_BODY_THRESHOLD = 24;
-
-    /**
-     * A body with at least this many compound leaves makes the native narrow
-     * phase dominate the step; such scenes use the multithreaded job system
-     * regardless of the body count.
-     */
-    private static final int HEAVY_BODY_CHILDREN = 2048;
-
-    /**
-     * Jolt buoyancy iterates the body's blocks per substep; above this count the
-     * loop is subsampled (with volume compensation) so a 30k-block body costs
-     * the same as a 4k-block one.
-     */
-    private static final int BUOYANCY_MAX_CHILDREN = 4096;
-
     /**
      * Strong reference: the native physics system only holds a raw pointer.
      */
@@ -368,19 +208,6 @@ public final class JoltPhysicsScene {
      * Native filter deciding which contact pairs reach {@link #contactListener}.
      */
     private final ObjectLayerPairFilterTable listenerFilter;
-
-    public final JoltVoxelColliderData.Registry colliderRegistry = new JoltVoxelColliderData.Registry();
-
-    /**
-     * Set by the pipeline. Kept for API compatibility; box (re)building happens
-     * on the server thread in the pipeline, never during rebuilds.
-     */
-    private volatile JoltVoxelColliderBakery colliderBakery;
-
-    public void attachColliderBakery(final JoltVoxelColliderBakery bakery) {
-        this.colliderBakery = bakery;
-    }
-
     private final Int2ObjectOpenHashMap<SableBody> bodies = new Int2ObjectOpenHashMap<>();
     private final Int2ObjectOpenHashMap<SableBody> bodiesByJoltId = new Int2ObjectOpenHashMap<>();
     /**
@@ -397,49 +224,20 @@ public final class JoltPhysicsScene {
      * runtime id 0 is valid).
      */
     private final Long2IntOpenHashMap sectionOwners = new Long2IntOpenHashMap();
-
-    {
-        this.sectionOwners.defaultReturnValue(-1);
-    }
     private final Long2ObjectOpenHashMap<JointRecord> joints = new Long2ObjectOpenHashMap<>();
+    private final LinkedHashSet<JoltGenericConstraintHandle> pendingFrames = new LinkedHashSet<>();
+    // Multiple joints can independently suppress contacts for the same pair.
+    private final Long2IntOpenHashMap suppressedContacts = new Long2IntOpenHashMap();
     private final Long2ObjectOpenHashMap<RopeStrand> ropes = new Long2ObjectOpenHashMap<>();
-
-    private final Int2ObjectOpenHashMap<Quaterniond> angularFollowPrev = new Int2ObjectOpenHashMap<>();
-    private final Int2ObjectOpenHashMap<Vector3d> angularCachedOmega = new Int2ObjectOpenHashMap<>();
-
-    public Quaterniond getAngularFollowPrev(final int joltId) {
-        return this.angularFollowPrev.get(joltId);
-    }
-
-    public void setAngularFollowPrev(final int joltId, final Quaterniond q) {
-        this.angularFollowPrev.computeIfAbsent(joltId, k -> new Quaterniond()).set(q);
-    }
-
-    public Vector3d getCachedAngularOmega(final int joltId) {
-        return this.angularCachedOmega.get(joltId);
-    }
-
-    public void setCachedAngularOmega(final int joltId, final Vector3d omega) {
-        this.angularCachedOmega.computeIfAbsent(joltId, k -> new Vector3d()).set(omega);
-    }
-
-    public void clearAngularServo(final int joltId) {
-        this.angularFollowPrev.remove(joltId);
-        this.angularCachedOmega.remove(joltId);
-    }
-
     private final AtomicInteger nextRuntimeId = new AtomicInteger();
     private final AtomicLong nextJointId = new AtomicLong(1);
     private final AtomicLong nextRopeId = new AtomicLong(1);
-
     private final ObjectArrayList<double[]> reportedCollisions = new ObjectArrayList<>();
-
     /**
      * Guards reportedCollisions: Jolt fires contact callbacks from worker threads
      * when the solver runs multithreaded.
      */
     private final Object reportedLock = new Object();
-
     /**
      * Bodies and global chunks whose shapes must be rebuilt; block edits mark them
      * dirty and the actual rebuild runs once per simulation step.
@@ -450,21 +248,125 @@ public final class JoltPhysicsScene {
      * Global chunks whose body could not be created (body limit reached); retried.
      */
     private final ReferenceOpenHashSet<GlobalChunk> pendingTerrainBodies = new ReferenceOpenHashSet<>();
+    /**
+     * Scratch buffer for {@link #rotateInto}; ThreadLocal because callers run
+     * both on the server thread and on buoyancy/Jolt job threads.
+     */
+    private final ThreadLocal<Vector3f> rotateOut = ThreadLocal.withInitial(Vector3f::new);
+    private final ThreadLocal<Quat> tmpQuat = ThreadLocal.withInitial(Quat::new);
+    private final ThreadLocal<RVec3> tmpCom = ThreadLocal.withInitial(RVec3::new);
+    private final ThreadLocal<RVec3> tmpPoint = ThreadLocal.withInitial(RVec3::new);
+    private final ThreadLocal<Vec3> tmpVec = ThreadLocal.withInitial(Vec3::new);
+    /**
+     * Scratch offset for parent inserts (one use at a time per thread).
+     */
+    private final ThreadLocal<Vec3> sectionVecScratch = ThreadLocal.withInitial(Vec3::new);
+    private final ThreadLocal<Quat> sectionQuatScratch = ThreadLocal.withInitial(Quat::new);
+    /**
+     * Scratch classification arrays for {@link #buildGlobalChunkShape} (server
+     * thread only — chunk bodies are refreshed sequentially): reuses 20 KB per
+     * refresh instead of allocating it.
+     */
+    private final int[] globalCellScratch = new int[ChunkSectionData.BLOCKS];
+    private final boolean[] globalUsedScratch = new boolean[ChunkSectionData.BLOCKS];
+    /**
+     * Section keys of global chunks that contain at least one fluid block; buoyancy
+     * is skipped entirely when empty.
+     */
+    private final LongOpenHashSet fluidSections = new LongOpenHashSet();
+    /**
+     * Native list of the awake bodies, filled by Jolt every step.
+     */
+    private final BodyIdVector activeIds = new BodyIdVector();
+    /**
+     * Bodies whose snapshot must be re-read (created, or velocity changed by an impulse).
+     */
+    private final ObjectArrayList<SableBody> staleSnapshots = new ObjectArrayList<>();
+    private final ObjectArrayList<SableBody> extraSnapshots = new ObjectArrayList<>();
+    // Reusable objects for updateContraptionMotion (server thread only).
+    private final RVec3 tmpMovePos = new RVec3();
+    private final Quat tmpMoveRot = new Quat();
+    /**
+     * Reused output buffer of {@link #clearCollisions} (server thread only).
+     */
+    private final double[] collisionOut = new double[100 * 15];
+    private final Object pendingCallbacksLock = new Object();
+    private final Int2ObjectOpenHashMap<Body> ropePointBodies = new Int2ObjectOpenHashMap<>();
+    private BodyIdArray snapshotIds;
+    private long snapshotGen = 1;
 
+    //region Body records
+    private DoubleBuffer snapshotPos;
+    private FloatBuffer snapshotRot;
+    private FloatBuffer snapshotLin;
+    private FloatBuffer snapshotAng;
+    private ByteBuffer snapshotActive;
+    /**
+     * Set by the pipeline. Kept for API compatibility; box (re)building happens
+     * on the server thread in the pipeline, never during rebuilds.
+     */
+    private volatile JoltVoxelColliderBakery colliderBakery;
     private int groundBodyId;
     private boolean disposed;
-
-    final double gravityX;
-    final double gravityY;
-    final double gravityZ;
-    final double universalDrag;
-
     /**
      * Velocity/position solver steps requested by Sable's config; the heavy-body
      * reduction restores these.
      */
     private int configuredVelocitySteps = 10;
+    private int rapierSolverIterations = 10;
     private int configuredPositionSteps = 4;
+    private Body groundBody;
+    private long flushCounter;
+
+    //endregion
+
+    //region Body management
+    private long lastCapacityWarnNanos;
+    private long lastUpdateErrorNanos;
+    private boolean hasExternalImpulse;
+    private int collisionSteps = 1;
+    /**
+     * Whether any tracked body currently holds a huge compound; maintained by
+     * {@link #refreshBodySnapshot} so the pre-step job-system choice needs no
+     * dedicated scan (one tick stale at most — a pure performance heuristic).
+     */
+    private boolean snapshotHeavyBody;
+    /**
+     * Bodies read by the previous refresh because they were awake: the ones
+     * that fell asleep during this step are read one last time.
+     */
+    private ObjectArrayList<SableBody> lastAwake = new ObjectArrayList<>();
+    private ObjectArrayList<SableBody> currentAwake = new ObjectArrayList<>();
+    private java.nio.LongBuffer snapshotUser;
+    /**
+     * Leading slots of {@link #snapshotIds} holding body ids (the rest is ground padding).
+     */
+    private int snapshotIdsFilled;
+    private long lastPoisonLogNanos;
+    /**
+     * Whether the reduced solver iteration depth is currently applied (heavy-body
+     * scenes only; restored when the heavy body goes away).
+     */
+    private boolean reducedSolverApplied;
+    private long lastWorldDump;
+    private int collisionCount;
+    private ObjectArrayList<PendingCallback> pendingCallbacks = new ObjectArrayList<>();
+    /**
+     * Results of the previous step's callbacks, keyed by block position (plot
+     * and world coordinates never overlap). Replaced wholesale between steps;
+     * read by contact callbacks during the update.
+     */
+    private volatile Long2ObjectOpenHashMap<CallbackResult> callbackResults = new Long2ObjectOpenHashMap<>();
+
+    //endregion
+
+    //region Pose / mass / teleport
+    private long lastCallbackErrorNanos;
+    private long lastListenerErrorNanos;
+
+    {
+        this.sectionOwners.defaultReturnValue(-1);
+    }
 
     JoltPhysicsScene(final double gravityX, final double gravityY, final double gravityZ, final double universalDrag) {
         JoltNative.ensureInitialized();
@@ -564,8 +466,39 @@ public final class JoltPhysicsScene {
         this.createGround();
     }
 
-    public boolean isRapierCompatible() {
-        return this.rapierMode;
+    private static synchronized JobSystem sharedJobSystem(final int configuredThreads) {
+        if (sharedJobSystem == null) {
+            final int threads = configuredThreads > 0 ? configuredThreads : Math.max(1, CPU_COUNT - 1);
+            // Extra barriers so dimensions ticked in parallel by other mods never starve.
+            sharedJobSystem = new JobSystemThreadPool(Jolt.cMaxPhysicsJobs, Jolt.cMaxPhysicsBarriers * 2, threads);
+        }
+        return sharedJobSystem;
+    }
+
+    private static synchronized ExecutorService sharedWorkers() {
+        if (sharedWorkers == null) {
+            sharedWorkerCount = Math.max(1, CPU_COUNT - 2);
+            final AtomicInteger counter = new AtomicInteger();
+            sharedWorkers = Executors.newFixedThreadPool(sharedWorkerCount, r -> {
+                final Thread t = new Thread(r, "sable-jolt-worker-" + counter.incrementAndGet());
+                t.setDaemon(true);
+                return t;
+            });
+        }
+        return sharedWorkers;
+    }
+
+    /**
+     * Creates a box shape whose convex radius never exceeds its smallest half
+     * extent (Jolt only asserts this in debug builds; a larger radius turns
+     * the support function inside out and produces garbage contacts).
+     */
+    public static BoxShape newBoxShape(final float hx, final float hy, final float hz, final float convexRadius) {
+        final float ex = Math.max(hx, 1.0e-4f);
+        final float ey = Math.max(hy, 1.0e-4f);
+        final float ez = Math.max(hz, 1.0e-4f);
+        final float radius = Math.min(convexRadius, 0.5f * Math.min(ex, Math.min(ey, ez)));
+        return new BoxShape(ex, ey, ez, radius);
     }
 
     /**
@@ -605,7 +538,171 @@ public final class JoltPhysicsScene {
         return true;
     }
 
-    private Body groundBody;
+    /**
+     * Number of sub-shape ID bits a compound with {@code n} children uses
+     * (Jolt's {@code CompoundShape::GetSubShapeIDBits}).
+     */
+    static int subShapeBits(final int n) {
+        return n <= 1 ? 0 : 32 - Integer.numberOfLeadingZeros(n - 1);
+    }
+
+    private static boolean isFinite(final Matrix3dc m) {
+        return Double.isFinite(m.m00()) && Double.isFinite(m.m01()) && Double.isFinite(m.m02())
+                && Double.isFinite(m.m10()) && Double.isFinite(m.m11()) && Double.isFinite(m.m12())
+                && Double.isFinite(m.m20()) && Double.isFinite(m.m21()) && Double.isFinite(m.m22());
+    }
+
+    private static boolean isSolidBlock(final int packed, @Nullable final JoltVoxelColliderData entry) {
+        final int colliderId = ChunkSectionData.colliderIdOf(packed);
+        final int voxelState = ChunkSectionData.voxelStateOf(packed);
+        // voxel states: 0=empty, 1=face, 2=edge, 3=corner, 4=interior
+        if (voxelState < 1 || voxelState > 3 || colliderId <= 0 || entry == null) {
+            return false;
+        }
+        // fluids never produce collision; they only contribute buoyancy and drag
+        if (entry.isFluid) {
+            return false;
+        }
+        return entry.hasBoxes();
+    }
+
+    private static String appendReject(final String log, final int x, final int y, final int z, final String reason) {
+        final String entry = "block(" + x + "," + y + "," + z + ") " + reason;
+        return log == null ? entry : log + "; " + entry;
+    }
+
+    /**
+     * Runs {@code action} for every index in [0, n) on the shared worker pool;
+     * the calling thread takes the first slice. Returns after all finished.
+     */
+    private static void runParallelIndices(final int n, final IntConsumer action) {
+        final ExecutorService pool = sharedWorkers();
+        final int workers = Math.min(sharedWorkerCount + 1, n);
+        if (workers <= 1) {
+            for (int i = 0; i < n; i++) {
+                action.accept(i);
+            }
+            return;
+        }
+
+        // Slices are collected first so the latch matches the number of tasks
+        // actually submitted; otherwise an empty trailing slice would leave the
+        // caller waiting on counts that never happen (permanent server stall).
+        final int sliceSize = (n + workers - 1) / workers;
+        final IntArrayList starts = new IntArrayList(workers);
+        for (int w = 1; w < workers; w++) {
+            final int from = w * sliceSize;
+            if (from >= n) {
+                break;
+            }
+            starts.add(from);
+        }
+
+        final CountDownLatch latch = new CountDownLatch(starts.size());
+        for (int s = 0; s < starts.size(); s++) {
+            final int from = starts.getInt(s);
+            final int to = Math.min(n, from + sliceSize);
+            pool.execute(() -> {
+                try {
+                    for (int i = from; i < to; i++) {
+                        action.accept(i);
+                    }
+                } catch (final Throwable t) {
+                    Sable.LOGGER.error("[SableJolt] parallel task failed", t);
+                } finally {
+                    latch.countDown();
+                }
+            });
+        }
+        final int headEnd = Math.min(sliceSize, n);
+        for (int i = 0; i < headEnd; i++) {
+            action.accept(i);
+        }
+        boolean interrupted = false;
+        while (true) {
+            try {
+                latch.await();
+                break;
+            } catch (final InterruptedException e) {
+                // Never return before the workers are done: they still touch
+                // shared state.
+                interrupted = true;
+            }
+        }
+        if (interrupted) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private static int floor(final double v) {
+        return (int) Math.floor(v);
+    }
+
+    private static long blockKey(final int x, final int y, final int z) {
+        return (((long) x & 0x3FFFFFFL) << 38) | (((long) z & 0x3FFFFFFL) << 12) | ((long) y & 0xFFFL);
+    }
+
+    private static long bodyPair(int a, int b) {
+        return ((long) Math.min(a, b) << 32) | (Math.max(a, b) & 0xffff_ffffL);
+    }
+
+    private static int unpackChunkX(final long key) {
+        return (int) (key >> 42);
+    }
+
+    private static int unpackChunkY(final long key) {
+        return (int) ((key << 44) >> 44);
+    }
+
+    private static int unpackChunkZ(final long key) {
+        return (int) ((key << 22) >> 42);
+    }
+
+    private static Body wrapContactBody(final long bodyVa) {
+        final var cache = BODY_WRAPPER_CACHE.get();
+        Body wrapper = cache.get(bodyVa);
+        if (wrapper == null) {
+            wrapper = new Body(bodyVa);
+            cache.put(bodyVa, wrapper);
+            if (cache.size() > 4096) {
+                // Bound entries churned by short-lived bodies (rope points);
+                // repopulates lazily and stays correct (address-keyed).
+                cache.clear();
+            }
+        }
+        return wrapper;
+    }
+
+    private BoxShape sharedBoxShape(final float hx, final float hy, final float hz) {
+        // Fast path: probe with a reusable ThreadLocal key (no allocation on hit;
+        // hits dominate — terrain slabs repeat a handful of sizes). The probe is
+        // never stored: on miss a dedicated immutable copy becomes the map key,
+        // so later set() calls cannot corrupt the stored hash.
+        final BoxKey probe = BOX_KEY.get().set(hx, hy, hz);
+        final BoxShape existing = this.sharedBoxShapes.get(probe);
+        if (existing != null) {
+            return existing;
+        }
+        final BoxShape created = newBoxShape(hx, hy, hz, 0.02f);
+        final BoxShape raced = this.sharedBoxShapes.putIfAbsent(new BoxKey(hx, hy, hz), created);
+        return raced != null ? raced : created;
+    }
+
+    //endregion
+
+    //region Voxel geometry
+
+    public BodyInterface getBodyInterface() {
+        return this.bi;
+    }
+
+    public void attachColliderBakery(final JoltVoxelColliderBakery bakery) {
+        this.colliderBakery = bakery;
+    }
+
+    public boolean isRapierCompatible() {
+        return this.rapierMode;
+    }
 
     private void createGround() {
         // The ground body MUST sit at the world origin: constraint anchors on the
@@ -624,386 +721,6 @@ public final class JoltPhysicsScene {
     public int groundBodyId() {
         return this.groundBodyId;
     }
-
-    //region Body records
-
-    /**
-     * One collision leaf: a box of the block at (bx, by, bz). Coordinates are in
-     * the owner's block space (plot or contraption-local), world space for terrain.
-     */
-    public static final class Child {
-        public final int bx;
-        public final int by;
-        public final int bz;
-        public final int colliderId;
-        /**
-         * The body the block belongs to; null for terrain.
-         */
-        @Nullable
-        public final SableBody owner;
-
-        public Child(final int bx, final int by, final int bz, final int colliderId, @Nullable final SableBody owner) {
-            this.bx = bx;
-            this.by = by;
-            this.bz = bz;
-            this.colliderId = colliderId;
-            this.owner = owner;
-        }
-    }
-
-    private static final BodySection[] NO_SECTIONS = new BodySection[0];
-    private static final SableBody[] NO_BODIES = new SableBody[0];
-    private static final Child[] NO_CHILDREN = new Child[0];
-    private static final int[] NO_INTS = new int[0];
-    private static final float[] NO_FLOATS = new float[0];
-
-    /**
-     * The built shape of one 16³ section of a body. The shape's local origin is
-     * placed at (ox, oy, oz) in the body's block space, so the section never has
-     * to be rebuilt when the body's center of mass moves.
-     */
-    static final class BodySection {
-        final long key;
-        final ConstShape shape;
-        /**
-         * Keeps a created static compound alive while cached.
-         */
-        @Nullable
-        final ShapeRefC ref;
-        final double ox;
-        final double oy;
-        final double oz;
-        final Child[] children;
-        /**
-         * Sub-shape ID bits of the section compound; 0 for a single leaf.
-         */
-        final int leafBits;
-        /**
-         * Unique solid blocks (x, y, z triples) and their buoyancy volume factor.
-         */
-        final int[] blocks;
-        final float[] volumes;
-        /**
-         * Holds blocks with special contact behavior (friction, restitution, callbacks).
-         */
-        final boolean special;
-
-        BodySection(final long key, final ConstShape shape, @Nullable final ShapeRefC ref,
-                    final double ox, final double oy, final double oz,
-                    final Child[] children, final int leafBits, final int[] blocks, final float[] volumes, final boolean special) {
-            this.key = key;
-            this.shape = shape;
-            this.ref = ref;
-            this.ox = ox;
-            this.oy = oy;
-            this.oz = oz;
-            this.children = children;
-            this.leafBits = leafBits;
-            this.blocks = blocks;
-            this.volumes = volumes;
-            this.special = special;
-        }
-
-        @Nullable
-        Child leaf(final int relativeId) {
-            if (this.leafBits == 0) {
-                return this.children.length == 1 ? this.children[0] : null;
-            }
-            final int j = relativeId & ((1 << this.leafBits) - 1);
-            return j < this.children.length ? this.children[j] : null;
-        }
-    }
-
-    /**
-     * Number of sub-shape ID bits a compound with {@code n} children uses
-     * (Jolt's {@code CompoundShape::GetSubShapeIDBits}).
-     */
-    static int subShapeBits(final int n) {
-        return n <= 1 ? 0 : 32 - Integer.numberOfLeadingZeros(n - 1);
-    }
-
-    /**
-     * Bookkeeping for a single rigid body managed by this scene.
-     */
-    public static final class SableBody {
-        public enum Kind {SUB_LEVEL, BOX, CONTRAPTION}
-
-        public final Kind kind;
-        public final int runtimeId;
-        /**
-         * Native body id; 0 while the body has no native body (body limit
-         * reached, or a contraption embedded in its mount's compound).
-         */
-        public int joltId;
-
-        /**
-         * The Java wrapper of the native body, kept alive for the body's lifetime.
-         * {@code new Body(long)} takes a virtual address, not a body ID, so the
-         * wrapper from {@code createBody} must be retained instead of reconstructed.
-         */
-        public Body body;
-        int listIndex = -1;
-        /**
-         * Current object layer of the native body.
-         */
-        int layer = LAYER_MOVING;
-
-        /**
-         * The assembled parent compound (sections, then embedded contraptions).
-         */
-        public MutableCompoundShape shape;
-        /**
-         * Every collision leaf, flattened in section order.
-         */
-        public final ObjectArrayList<Child> children = new ObjectArrayList<>();
-
-        /**
-         * Own chunk store of kinematic contraptions (they have no plot java-side).
-         */
-        public final Long2ObjectOpenHashMap<ChunkSectionData> chunks = new Long2ObjectOpenHashMap<>();
-
-        public int minX;
-        public int minY;
-        public int minZ;
-        public int maxX;
-        public int maxY;
-        public int maxZ;
-        public boolean hasBounds;
-
-        public final Vector3d centerOfMass = new Vector3d();
-
-        // Section cache (see rebuildShape)
-        final Long2ObjectOpenHashMap<BodySection> sections = new Long2ObjectOpenHashMap<>();
-        /**
-         * Plot sections this sub-level owns in the shared chunk store.
-         */
-        final LongOpenHashSet ownedSections = new LongOpenHashSet();
-        final LongOpenHashSet dirtySections = new LongOpenHashSet();
-        boolean boundsDirty = true;
-        boolean parentDirty = true;
-        BodySection[] assembled = NO_SECTIONS;
-        SableBody[] embedded = NO_BODIES;
-        int parentBits;
-        int leafCount;
-        /**
-         * Contacts must always reach the listener: special blocks or mounted contraptions.
-         */
-        boolean layerSpecial;
-        /**
-         * Upper bound of the distance from the center of mass to any block.
-         */
-        float boundRadius = 1.0f;
-        double shapeComX;
-        double shapeComY;
-        double shapeComZ;
-
-        // Unique solid blocks for buoyancy (x, y, z triples).
-        int[] buoyancyBlocks = NO_INTS;
-        float[] buoyancyVolumes = NO_FLOATS;
-        int buoyancyCount;
-
-        // Per-tick buoyancy of the Rapier model, applied every substep.
-        boolean hasTickBuoyancy;
-        double tickFx;
-        double tickFy;
-        double tickFz;
-        double tickTx;
-        double tickTy;
-        double tickTz;
-
-        // Kinematic contraptions
-        public int mountId = -1;
-        /**
-         * Contraption pose: block-space position of its center of mass in the
-         * mount (world space when unmounted) and orientation relative to it.
-         */
-        public final Vector3d relPos = new Vector3d();
-        public final Quaterniond relRot = new Quaterniond(1.0, 0.0, 0.0, 0.0);
-        /**
-         * Contraption velocities in its own frame (Rapier "fake velocities").
-         */
-        public final Vector3d linVel = new Vector3d();
-        public final Vector3d angVel = new Vector3d();
-        /**
-         * Contraptions embedded in this sub-level's compound.
-         */
-        final ObjectArrayList<SableBody> mountedContraptions = new ObjectArrayList<>(0);
-        /**
-         * Whether this contraption is currently part of its mount's compound.
-         */
-        boolean embeddedInMount;
-        /**
-         * Activate the body at the next compound assembly (mounted contraptions changed).
-         */
-        boolean wakeOnAssemble;
-
-        /**
-         * Joints and rope attachments using this body (skips the scan on COM shifts).
-         */
-        int attachmentCount;
-
-        // Last applied mass properties (re-applied if the native body is created late).
-        double appliedMass = Double.NaN;
-        final Matrix3d appliedInertia = new Matrix3d();
-
-        // Batch-read body state (see refreshBodySnapshot). Served while
-        // snapValid (sleeping bodies keep theirs); otherwise direct JNI reads
-        // are used instead. Also holds the last known good pose.
-        boolean snapValid;
-        boolean snapQueued;
-        long snapGen;
-        double snapX;
-        double snapY;
-        double snapZ;
-        double snapComX;
-        double snapComY;
-        double snapComZ;
-        float snapQx;
-        float snapQy;
-        float snapQz;
-        float snapQw = 1.0f;
-        float snapVx;
-        float snapVy;
-        float snapVz;
-        float snapAx;
-        float snapAy;
-        float snapAz;
-        /**
-         * Awake as of the last snapshot; set eagerly when this scene activates
-         * the body between steps.
-         */
-        boolean snapActive = true;
-
-        // Deepest contact penetration this step (plus its outward normal) for
-        // creatively dragged bodies — used by the end-of-step push-out.
-        // Reset in flushDirty, accumulated in the contact listener.
-        double dragPenDepth;
-        double dragPenNx;
-        double dragPenNy;
-        double dragPenNz;
-
-        // Kept for the benchmarks; the section cache replaced the full-rebuild
-        // dedup and throttle.
-        long rebuiltDataVersion = -1;
-        long lastShapeRebuildNanos;
-
-        public SableBody(final Kind kind, final int runtimeId) {
-            this.kind = kind;
-            this.runtimeId = runtimeId;
-        }
-
-        public boolean contains(final int x, final int y, final int z) {
-            return this.hasBounds
-                    && x >= this.minX && x <= this.maxX
-                    && y >= this.minY && y <= this.maxY
-                    && z >= this.minZ && z <= this.maxZ;
-        }
-
-        /**
-         * Resolves a contact sub-shape ID to its leaf. The ID is decoded
-         * arithmetically: the parent compound contributes the low
-         * {@code parentBits} (child index), the section compound the next
-         * {@code leafBits} (leaf index); embedded contraptions recurse.
-         */
-        @Nullable
-        public Child childAt(final int subShapeId) {
-            final BodySection[] secs = this.assembled;
-            final SableBody[] emb = this.embedded;
-            final int n = secs.length + emb.length;
-            if (n == 0) {
-                return null;
-            }
-            final int pb = this.parentBits;
-            final int index = pb == 0 ? 0 : subShapeId & ((1 << pb) - 1);
-            final int rest = subShapeId >>> pb;
-            if (index < secs.length) {
-                return secs[index].leaf(rest);
-            }
-            final int k = index - secs.length;
-            return k < emb.length ? emb[k].childAt(rest) : null;
-        }
-    }
-
-    public static final class GlobalChunk {
-        final int cx;
-        final int cy;
-        final int cz;
-        ChunkSectionData data;
-        int joltId;
-
-        /**
-         * The Java wrapper of the native body; must stay referenced for the body's
-         * whole lifetime.
-         */
-        Body body;
-
-        /**
-         * Section shape, local to the section's minimum corner (the static body
-         * sits there; world-absolute float offsets lose precision far from spawn).
-         */
-        ConstShape shape;
-
-        Child[] children = NO_CHILDREN;
-        int leafBits;
-        /**
-         * Holds blocks with special contact behavior (friction, restitution, callbacks).
-         */
-        boolean special;
-        boolean layerSpecial;
-
-        GlobalChunk(final int cx, final int cy, final int cz, final ChunkSectionData data) {
-            this.cx = cx;
-            this.cy = cy;
-            this.cz = cz;
-            this.data = data;
-        }
-
-        @Nullable
-        Child childAt(final int subShapeId) {
-            final Child[] c = this.children;
-            if (c.length == 0) {
-                return null;
-            }
-            if (this.leafBits == 0) {
-                return c[0];
-            }
-            final int j = subShapeId & ((1 << this.leafBits) - 1);
-            return j < c.length ? c[j] : null;
-        }
-    }
-
-    public static final class JointRecord {
-        public long id;
-        public Constraint constraint;
-        public int joltIdA = -1;
-        public int joltIdB = -1;
-        public boolean contactsEnabled = true;
-        public boolean fixedContacts;
-        public TwoBodyConstraintSettings genericSettings;
-        public final double[][] limits = new double[6][2];
-        public final boolean[] locked = new boolean[6];
-    }
-
-    public static final class RopeAttachment {
-        int mountJoltId;
-        double x;
-        double y;
-        double z;
-        public Constraint constraint;
-    }
-
-    public static final class RopeStrand {
-        final IntArrayList points = new IntArrayList();
-        final ObjectArrayList<DistanceConstraint> joints = new ObjectArrayList<>();
-        double pointRadius;
-        double firstJointLength;
-        @Nullable RopeAttachment start;
-        @Nullable RopeAttachment end;
-    }
-
-    //endregion
-
-    //region Body management
 
     private SableBody createBody(final SableBody.Kind kind, final int runtimeId, final Vector3dc pos, final Quaterniondc rot, final int layer) {
         final SableBody previous = this.bodies.get(runtimeId);
@@ -1145,8 +862,6 @@ public final class JoltPhysicsScene {
         }
 
         if (sb.body != null) {
-            this.creativeDragBodies.remove(sb.joltId);
-            this.creativeRestorePending.remove(sb.joltId);
             this.bodiesByJoltId.remove(sb.joltId);
             this.removeFromBodyList(sb);
             // Native constraints and rope attachments hold raw references to their
@@ -1211,9 +926,12 @@ public final class JoltPhysicsScene {
         return previous;
     }
 
+    //endregion
+
+    //region Chunks
+
     /**
-     * Removes every joint and rope attachment mounted on the given body, and
-     * drops its servo caches. Called before the native body is destroyed so no
+     * Removes every joint and rope attachment mounted on the given body. Called before the native body is destroyed so no
      * native object keeps referencing the freed body.
      */
     private void detachBodyAttachments(final int joltId) {
@@ -1248,8 +966,6 @@ public final class JoltPhysicsScene {
                 }
             }
         }
-        this.angularFollowPrev.remove(joltId);
-        this.angularCachedOmega.remove(joltId);
     }
 
     public void createSubLevel(final int id, final Vector3dc pos, final Quaterniondc rot) {
@@ -1284,6 +1000,11 @@ public final class JoltPhysicsScene {
                 EMotionType.Dynamic, LAYER_MOVING_REPORT);
         bcs.setMotionQuality(EMotionQuality.LinearCast);
         bcs.setFriction(FRICTION_BOX);
+        // Sable's standalone boxes have no drag (unlike sub-levels).
+        if (this.rapierMode) {
+            bcs.setLinearDamping(0);
+            bcs.setAngularDamping(0);
+        }
         bcs.setApplyGyroscopicForce(true);
         final MassProperties mp = new MassProperties();
         mp.setMass((float) Math.max(mass, 1.0e-3));
@@ -1332,23 +1053,6 @@ public final class JoltPhysicsScene {
     @Nullable
     public SableBody bodyByJoltId(final int joltId) {
         return this.bodiesByJoltId.get(joltId);
-    }
-
-    //endregion
-
-    //region Pose / mass / teleport
-
-    /**
-     * Reusable destination for {@link #getPose} writes; avoids per-read allocations.
-     */
-    public static class PoseCache {
-        public double p1;
-        public double p2;
-        public double p3;
-        public double p4;
-        public double p5;
-        public double p6;
-        public double p7;
     }
 
     public void getPose(final int id, final PoseCache store) {
@@ -1447,12 +1151,6 @@ public final class JoltPhysicsScene {
         if (sb.body != null) {
             this.applyMassProperties(sb, mass, inertiaTensor);
         }
-    }
-
-    private static boolean isFinite(final Matrix3dc m) {
-        return Double.isFinite(m.m00()) && Double.isFinite(m.m01()) && Double.isFinite(m.m02())
-                && Double.isFinite(m.m10()) && Double.isFinite(m.m11()) && Double.isFinite(m.m12())
-                && Double.isFinite(m.m20()) && Double.isFinite(m.m21()) && Double.isFinite(m.m22());
     }
 
     private void applyMassProperties(final SableBody sb, final double mass, final Matrix3dc inertiaTensor) {
@@ -1677,6 +1375,7 @@ public final class JoltPhysicsScene {
         final RVec3 point = this.tmpPoint.get();
         point.set(com.xx() + offX, com.yy() + offY, com.zz() + offZ);
         body.addImpulse(imp, point);
+        this.hasExternalImpulse |= fx != 0 || fy != 0 || fz != 0;
         this.invalidateSnapshot(sb); // impulse changed the velocity
         if (wakeUp) {
             this.bi.activateBody(sb.joltId);
@@ -1709,22 +1408,13 @@ public final class JoltPhysicsScene {
         body.addImpulse(r.x, r.y, r.z);
         r = this.rotateInto((float) tx, (float) ty, (float) tz, rotX, rotY, rotZ, rotW);
         body.addAngularImpulse(r.x, r.y, r.z);
+        this.hasExternalImpulse |= fx != 0 || fy != 0 || fz != 0 || tx != 0 || ty != 0 || tz != 0;
         this.invalidateSnapshot(sb); // impulse changed the velocity
         if (wakeUp) {
             this.bi.activateBody(sb.joltId);
             sb.snapActive = true;
         }
     }
-
-    /**
-     * Scratch buffer for {@link #rotateInto}; ThreadLocal because callers run
-     * both on the server thread and on buoyancy/Jolt job threads.
-     */
-    private final ThreadLocal<Vector3f> rotateOut = ThreadLocal.withInitial(Vector3f::new);
-    private final ThreadLocal<Quat> tmpQuat = ThreadLocal.withInitial(Quat::new);
-    private final ThreadLocal<RVec3> tmpCom = ThreadLocal.withInitial(RVec3::new);
-    private final ThreadLocal<RVec3> tmpPoint = ThreadLocal.withInitial(RVec3::new);
-    private final ThreadLocal<Vec3> tmpVec = ThreadLocal.withInitial(Vec3::new);
 
     /**
      * Rotates a vector by a quaternion, writing the result into a per-thread
@@ -1760,24 +1450,6 @@ public final class JoltPhysicsScene {
         return new RVec3(x - sb.centerOfMass.x, y - sb.centerOfMass.y, z - sb.centerOfMass.z);
     }
 
-    //endregion
-
-    //region Voxel geometry
-
-    private static boolean isSolidBlock(final int packed, @Nullable final JoltVoxelColliderData entry) {
-        final int colliderId = ChunkSectionData.colliderIdOf(packed);
-        final int voxelState = ChunkSectionData.voxelStateOf(packed);
-        // voxel states: 0=empty, 1=face, 2=edge, 3=corner, 4=interior
-        if (voxelState < 1 || voxelState > 3 || colliderId <= 0 || entry == null) {
-            return false;
-        }
-        // fluids never produce collision; they only contribute buoyancy and drag
-        if (entry.isFluid) {
-            return false;
-        }
-        return entry.hasBoxes();
-    }
-
     /**
      * Brings a body's compound up to date: rebuilds dirty sections, then
      * reassembles the small parent compound when sections, embedded
@@ -1788,6 +1460,10 @@ public final class JoltPhysicsScene {
     private void rebuildShape(final SableBody sb) {
         this.rebuildShape(sb, true);
     }
+
+    //endregion
+
+    //region Kinematic contraptions
 
     /**
      * @param parallelSections build many dirty sections on the worker pool; must
@@ -1939,18 +1615,6 @@ public final class JoltPhysicsScene {
     }
 
     /**
-     * Shared identity rotation for compound {@code addShape} calls. The Jolt
-     * wrappers read the components immediately and never retain the reference,
-     * so one instance serves all threads; {@code Quat.sIdentity()} would
-     * allocate a new object per leaf (thousands per rebuild).
-     */
-    private static final Quat IDENTITY_QUAT = new Quat(0.0f, 0.0f, 0.0f, 1.0f);
-
-    /** Scratch offset for parent inserts (one use at a time per thread). */
-    private final ThreadLocal<Vec3> sectionVecScratch = ThreadLocal.withInitial(Vec3::new);
-    private final ThreadLocal<Quat> sectionQuatScratch = ThreadLocal.withInitial(Quat::new);
-
-    /**
      * Builds the parent compound from the cached section shapes (offset by the
      * current center of mass) plus the shapes of embedded contraptions, and
      * installs it on the native body.
@@ -2013,62 +1677,6 @@ public final class JoltPhysicsScene {
                     sb.minX, sb.minY, sb.minZ, sb.maxX, sb.maxY, sb.maxZ, comX, comY, comZ);
         }
     }
-
-    /**
-     * Reusable per-thread leaf accumulator for {@link #buildBodySection}:
-     * flat primitive arrays instead of one {@code Vec3} + list node per leaf.
-     * A 16³ section holds at most a few thousand leaves; the arrays grow once
-     * per thread and are reused by every later section.
-     */
-    private static final class SectionScratch {
-        float[] ox = new float[256];
-        float[] oy = new float[256];
-        float[] oz = new float[256];
-        ConstShape[] shapes = new ConstShape[256];
-        Child[] children = new Child[256];
-        int count;
-        int[] blocks = new int[768];
-        float[] volumes = new float[256];
-        int blockCount;
-
-        void ensure(final int needed) {
-            if (needed <= this.ox.length) {
-                return;
-            }
-            int cap = this.ox.length;
-            while (cap < needed) {
-                cap <<= 1;
-            }
-            this.ox = Arrays.copyOf(this.ox, cap);
-            this.oy = Arrays.copyOf(this.oy, cap);
-            this.oz = Arrays.copyOf(this.oz, cap);
-            this.shapes = Arrays.copyOf(this.shapes, cap);
-            this.children = Arrays.copyOf(this.children, cap);
-        }
-
-        void ensureBlocks(final int needed) {
-            if (needed <= this.volumes.length) {
-                return;
-            }
-            int cap = this.volumes.length;
-            while (cap < needed) {
-                cap <<= 1;
-            }
-            this.blocks = Arrays.copyOf(this.blocks, cap * 3);
-            this.volumes = Arrays.copyOf(this.volumes, cap);
-        }
-
-        void releaseRefs() {
-            // Do not pin native shapes between rebuilds.
-            Arrays.fill(this.shapes, 0, this.count, null);
-            Arrays.fill(this.children, 0, this.count, null);
-            this.count = 0;
-            this.blockCount = 0;
-        }
-    }
-
-    private static final ThreadLocal<SectionScratch> SECTION_SCRATCH =
-            ThreadLocal.withInitial(SectionScratch::new);
 
     /**
      * Builds one section of a body from its chunk data, or returns null when
@@ -2218,15 +1826,6 @@ public final class JoltPhysicsScene {
         }
     }
 
-    private static String appendReject(final String log, final int x, final int y, final int z, final String reason) {
-        final String entry = "block(" + x + "," + y + "," + z + ") " + reason;
-        return log == null ? entry : log + "; " + entry;
-    }
-
-    //endregion
-
-    //region Chunks
-
     /**
      * Stores a chunk section. Global sections get (or refresh) their static
      * terrain body; plot sections mark the owning sub-level's section dirty.
@@ -2308,6 +1907,10 @@ public final class JoltPhysicsScene {
         }
     }
 
+    //endregion
+
+    //region Simulation
+
     private void markMountDirty(final SableBody contraption) {
         if (!contraption.embeddedInMount) {
             return;
@@ -2320,18 +1923,7 @@ public final class JoltPhysicsScene {
         }
     }
 
-    private long flushCounter;
-
     private void flushDirty() {
-        this.flushCreativeRestore();
-        if (!this.creativeDragBodies.isEmpty()) {
-            for (final int joltId : this.creativeDragBodies) {
-                final SableBody sb = this.bodyByJoltId(joltId);
-                if (sb != null) {
-                    sb.dragPenDepth = 0.0;
-                }
-            }
-        }
         this.flushCounter++;
         if ((this.flushCounter & 31) == 0) {
             this.retryPendingCreation();
@@ -2499,14 +2091,6 @@ public final class JoltPhysicsScene {
                              final int[] packed, final int count) {
         this.changeBlocks(wx, wy, wz, packed, null, count);
     }
-
-    /**
-     * Scratch classification arrays for {@link #buildGlobalChunkShape} (server
-     * thread only — chunk bodies are refreshed sequentially): reuses 20 KB per
-     * refresh instead of allocating it.
-     */
-    private final int[] globalCellScratch = new int[ChunkSectionData.BLOCKS];
-    private final boolean[] globalUsedScratch = new boolean[ChunkSectionData.BLOCKS];
 
     /**
      * Rebuilds the static chunk body's shape from the section data. Full cubes
@@ -2681,27 +2265,6 @@ public final class JoltPhysicsScene {
     }
 
     /**
-     * Growable float triple list (terrain leaf offsets).
-     */
-    private static final class FloatArrayCollector {
-        private float[] data = new float[96];
-        private int size;
-
-        void add(final float x, final float y, final float z) {
-            if (this.size + 3 > this.data.length) {
-                this.data = Arrays.copyOf(this.data, this.data.length * 2);
-            }
-            this.data[this.size++] = x;
-            this.data[this.size++] = y;
-            this.data[this.size++] = z;
-        }
-
-        float[] array() {
-            return this.data;
-        }
-    }
-
-    /**
      * Creates, updates or removes the static body of a global chunk so that it
      * matches the chunk's current shape and data.
      */
@@ -2789,8 +2352,6 @@ public final class JoltPhysicsScene {
         }
     }
 
-    private long lastCapacityWarnNanos;
-
     private void warnCapacity(final String what) {
         final long now = System.nanoTime();
         if (now - this.lastCapacityWarnNanos > 30_000_000_000L) {
@@ -2800,10 +2361,6 @@ public final class JoltPhysicsScene {
                     this.system.getNumBodies(), this.config.maxBodies, what);
         }
     }
-
-    //endregion
-
-    //region Kinematic contraptions
 
     /**
      * Creates a kinematic contraption. Contraptions mounted on a sub-level
@@ -2865,12 +2422,6 @@ public final class JoltPhysicsScene {
         }
     }
 
-    /**
-     * Section keys of global chunks that contain at least one fluid block; buoyancy
-     * is skipped entirely when empty.
-     */
-    private final LongOpenHashSet fluidSections = new LongOpenHashSet();
-
     public void removeKinematicContraption(final int id) {
         final SableBody sb = this.bodies.get(id);
         if (sb != null && sb.kind == SableBody.Kind.CONTRAPTION) {
@@ -2923,10 +2474,6 @@ public final class JoltPhysicsScene {
         this.markDirty(sb);
     }
 
-    //endregion
-
-    //region Simulation
-
     /**
      * Runs once per game tick before the substeps: the Rapier buoyancy model
      * computes its forces here and applies them in every substep (Rapier's
@@ -2941,8 +2488,6 @@ public final class JoltPhysicsScene {
         }
     }
 
-    private long lastUpdateErrorNanos;
-
     /**
      * Steps the simulation by one substep.
      */
@@ -2952,6 +2497,10 @@ public final class JoltPhysicsScene {
         }
         final long stepStartNanos = System.nanoTime();
         this.flushDirty();
+        if (!this.pendingFrames.isEmpty()) {
+            for (var joint : this.pendingFrames) joint.applyFrames();
+            this.pendingFrames.clear();
+        }
         if (this.rapierMode) {
             this.applyTickBuoyancy();
         } else {
@@ -2969,18 +2518,20 @@ public final class JoltPhysicsScene {
 
         // Adaptive solver depth (Jolt mode): a huge compound body resting on the
         // ground forms a contact island with thousands of points; halving the
-        // iteration depth there roughly halves the solver cost. Exception: while
-        // a creative drag is active the full depth is kept.
-        final boolean reducedSolver = !this.rapierMode && heavyBody && this.creativeDragBodies.isEmpty();
-        if (reducedSolver != this.reducedSolverApplied) {
-            final PhysicsSettings physics = this.system.getPhysicsSettings();
-            physics.setNumVelocitySteps(reducedSolver ? Math.max(5, this.configuredVelocitySteps / 2) : this.configuredVelocitySteps);
-            physics.setNumPositionSteps(reducedSolver ? Math.max(2, this.configuredPositionSteps / 2) : this.configuredPositionSteps);
-            this.system.setPhysicsSettings(physics);
+        // iteration depth there roughly halves the solver cost.
+        final boolean reducedSolver = !this.rapierMode && heavyBody && this.joints.isEmpty();
+        // Rapier integrates between solver iterations. A single Jolt integration
+        // per game substep overdamps fast motors and shifts the suspension phase.
+        final boolean driven = this.hasExternalImpulse || !this.joints.isEmpty() || !this.ropes.isEmpty();
+        final int steps = this.rapierMode && driven ? Math.clamp((int) Math.ceil(timeStep * 120.0), 1, 6) : 1;
+        this.hasExternalImpulse = false;
+        if (reducedSolver != this.reducedSolverApplied || steps != this.collisionSteps) {
             this.reducedSolverApplied = reducedSolver;
+            this.collisionSteps = steps;
+            this.applySolverSettings();
         }
 
-        final int errors = this.system.update((float) timeStep, 1, this.tempAllocator, jobs);
+        final int errors = this.system.update((float) timeStep, steps, this.tempAllocator, jobs);
         if (errors != EPhysicsUpdateError.None) {
             this.warnUpdateErrors(errors);
         }
@@ -2997,15 +2548,13 @@ public final class JoltPhysicsScene {
         final long updateNanos = System.nanoTime() - stepStartNanos;
         if (!this.rapierMode && updateNanos > 250_000_000L) {
             for (final SableBody sb : this.bodyList) {
-                if (sb.leafCount >= HEAVY_BODY_CHILDREN && sb.body.isActive()
-                        && !this.creativeDragBodies.contains(sb.joltId)) {
+                if (sb.leafCount >= HEAVY_BODY_CHILDREN && sb.body != null && sb.body.isActive() && sb.attachmentCount == 0) {
                     if (sb.snapVx * sb.snapVx + sb.snapVy * sb.snapVy + sb.snapVz * sb.snapVz < 0.5f) {
                         this.bi.deactivateBody(sb.joltId);
                     }
                 }
             }
         }
-        this.pushDraggedOutOfPenetration();
     }
 
     private void warnUpdateErrors(final int errors) {
@@ -3024,68 +2573,6 @@ public final class JoltPhysicsScene {
         Sable.LOGGER.warn("[SableJolt] Physics capacity exceeded (error flags {}), some contacts were skipped this step;"
                 + " raise{} in config/sable_jolt_physics.properties", errors, what);
     }
-
-    /**
-     * Allowed embed depth (m) of a dragged body before the push-out engages;
-     * contact slop below this is normal solver behavior.
-     */
-    private static final double DRAG_PUSH_SLOP = 0.12;
-    /**
-     * Max push-out distance (m) per step for a dragged body.
-     */
-    private static final double DRAG_PUSH_MAX = 1.5;
-
-    /**
-     * Nudges creatively dragged bodies out of deep penetration. Rotating or
-     * dragging a huge body can sweep its parts meters into the terrain within
-     * a single tick — faster than the solver's per-step recovery — which would
-     * otherwise ratchet the body underground. The snapshot fields are updated
-     * together with the body so later reads stay consistent.
-     */
-    private void pushDraggedOutOfPenetration() {
-        if (this.creativeDragBodies.isEmpty()) {
-            return;
-        }
-        for (final int joltId : this.creativeDragBodies) {
-            final SableBody sb = this.bodyByJoltId(joltId);
-            if (sb == null || sb.dragPenDepth <= DRAG_PUSH_SLOP) {
-                continue;
-            }
-            final double push = Math.min(sb.dragPenDepth - DRAG_PUSH_SLOP, DRAG_PUSH_MAX);
-            sb.snapX += sb.dragPenNx * push;
-            sb.snapY += sb.dragPenNy * push;
-            sb.snapZ += sb.dragPenNz * push;
-            sb.snapComX = sb.snapX;
-            sb.snapComY = sb.snapY;
-            sb.snapComZ = sb.snapZ;
-            this.bi.setPositionAndRotation(joltId, sb.snapX, sb.snapY, sb.snapZ,
-                    sb.snapQx, sb.snapQy, sb.snapQz, sb.snapQw, EActivation.DontActivate);
-        }
-    }
-
-    /**
-     * Whether any tracked body currently holds a huge compound; maintained by
-     * {@link #refreshBodySnapshot} so the pre-step job-system choice needs no
-     * dedicated scan (one tick stale at most — a pure performance heuristic).
-     */
-    private boolean snapshotHeavyBody;
-
-    /**
-     * Native list of the awake bodies, filled by Jolt every step.
-     */
-    private final BodyIdVector activeIds = new BodyIdVector();
-    /**
-     * Bodies read by the previous refresh because they were awake: the ones
-     * that fell asleep during this step are read one last time.
-     */
-    private ObjectArrayList<SableBody> lastAwake = new ObjectArrayList<>();
-    private ObjectArrayList<SableBody> currentAwake = new ObjectArrayList<>();
-    /**
-     * Bodies whose snapshot must be re-read (created, or velocity changed by an impulse).
-     */
-    private final ObjectArrayList<SableBody> staleSnapshots = new ObjectArrayList<>();
-    private final ObjectArrayList<SableBody> extraSnapshots = new ObjectArrayList<>();
-    private java.nio.LongBuffer snapshotUser;
 
     /**
      * Marks a body's snapshot stale: reads fall back to the native body until
@@ -3199,11 +2686,6 @@ public final class JoltPhysicsScene {
         this.snapshotHeavyBody = heavyBody;
     }
 
-    /**
-     * Leading slots of {@link #snapshotIds} holding body ids (the rest is ground padding).
-     */
-    private int snapshotIdsFilled;
-
     private void setBodyLayer(final SableBody sb, final int layer) {
         if (sb.body == null || sb.layer == layer) {
             return;
@@ -3214,7 +2696,7 @@ public final class JoltPhysicsScene {
 
     /**
      * Report layer for bodies whose contacts need Java (special blocks,
-     * mounted contraptions, creative drag) or that move fast enough for an
+     * mounted contraptions, filtered pairs) or that move fast enough for an
      * impact report (linear speed plus spin times the body radius).
      */
     private void classifyLayer(final SableBody sb) {
@@ -3222,7 +2704,7 @@ public final class JoltPhysicsScene {
             return;
         }
         final int desired;
-        if (sb.layerSpecial || this.creativeDragBodies.contains(sb.joltId)) {
+        if (sb.layerSpecial || sb.filteredPairs > 0) {
             desired = LAYER_MOVING_REPORT;
         } else if (!sb.snapActive) {
             desired = LAYER_MOVING;
@@ -3329,7 +2811,9 @@ public final class JoltPhysicsScene {
         return heavy && sb.snapActive;
     }
 
-    private long lastPoisonLogNanos;
+    //endregion
+
+    //region Buoyancy
 
     /**
      * Quarantines a body whose native state read back non-finite: restores the
@@ -3374,77 +2858,6 @@ public final class JoltPhysicsScene {
     private void runParallel(final List<SableBody> bodies, final java.util.function.Consumer<SableBody> action) {
         runParallelIndices(bodies.size(), i -> action.accept(bodies.get(i)));
     }
-
-    /**
-     * Runs {@code action} for every index in [0, n) on the shared worker pool;
-     * the calling thread takes the first slice. Returns after all finished.
-     */
-    private static void runParallelIndices(final int n, final IntConsumer action) {
-        final ExecutorService pool = sharedWorkers();
-        final int workers = Math.min(sharedWorkerCount + 1, n);
-        if (workers <= 1) {
-            for (int i = 0; i < n; i++) {
-                action.accept(i);
-            }
-            return;
-        }
-
-        // Slices are collected first so the latch matches the number of tasks
-        // actually submitted; otherwise an empty trailing slice would leave the
-        // caller waiting on counts that never happen (permanent server stall).
-        final int sliceSize = (n + workers - 1) / workers;
-        final IntArrayList starts = new IntArrayList(workers);
-        for (int w = 1; w < workers; w++) {
-            final int from = w * sliceSize;
-            if (from >= n) {
-                break;
-            }
-            starts.add(from);
-        }
-
-        final CountDownLatch latch = new CountDownLatch(starts.size());
-        for (int s = 0; s < starts.size(); s++) {
-            final int from = starts.getInt(s);
-            final int to = Math.min(n, from + sliceSize);
-            pool.execute(() -> {
-                try {
-                    for (int i = from; i < to; i++) {
-                        action.accept(i);
-                    }
-                } catch (final Throwable t) {
-                    Sable.LOGGER.error("[SableJolt] parallel task failed", t);
-                } finally {
-                    latch.countDown();
-                }
-            });
-        }
-        final int headEnd = Math.min(sliceSize, n);
-        for (int i = 0; i < headEnd; i++) {
-            action.accept(i);
-        }
-        boolean interrupted = false;
-        while (true) {
-            try {
-                latch.await();
-                break;
-            } catch (final InterruptedException e) {
-                // Never return before the workers are done: they still touch
-                // shared state.
-                interrupted = true;
-            }
-        }
-        if (interrupted) {
-            Thread.currentThread().interrupt();
-        }
-    }
-
-    /**
-     * Whether the reduced solver iteration depth is currently applied (heavy-body
-     * scenes only; restored when the heavy body goes away).
-     */
-    private boolean reducedSolverApplied;
-
-    private long lastWorldDump;
 
     private void staffWorldDump() {
         final long now = System.currentTimeMillis();
@@ -3495,6 +2908,8 @@ public final class JoltPhysicsScene {
         this.allChunks.clear();
         this.sectionOwners.clear();
         this.joints.clear();
+        this.pendingFrames.clear();
+        this.suppressedContacts.clear();
         this.ropes.clear();
         synchronized (this.dirtyBodies) {
             this.dirtyBodies.clear();
@@ -3502,10 +2917,6 @@ public final class JoltPhysicsScene {
         this.dirtyGlobalChunks.clear();
         this.pendingTerrainBodies.clear();
         this.fluidSections.clear();
-        this.angularFollowPrev.clear();
-        this.angularCachedOmega.clear();
-        this.creativeDragBodies.clear();
-        this.creativeRestorePending.clear();
         this.ropePointBodies.clear();
         this.callbackResults = new Long2ObjectOpenHashMap<>();
         synchronized (this.pendingCallbacksLock) {
@@ -3534,67 +2945,6 @@ public final class JoltPhysicsScene {
         return this.nextRuntimeId.getAndIncrement();
     }
 
-    //endregion
-
-    //region Buoyancy
-
-    /**
-     * Fluid lookup with a one-section cache (per call site).
-     */
-    private final class FluidProbe {
-        private long cachedKey = Long.MIN_VALUE;
-        @Nullable
-        private ChunkSectionData cached;
-
-        /**
-         * Returns the fluid level of a world block: 0 = none, 1..8 = level,
-         * 9 = full (source / level not uploaded).
-         */
-        int fluidAt(final int x, final int y, final int z) {
-            final long key = ChunkSectionData.packSectionPos(x >> 4, y >> 4, z >> 4);
-            if (key != this.cachedKey) {
-                this.cachedKey = key;
-                if (!JoltPhysicsScene.this.fluidSections.contains(key)) {
-                    this.cached = null;
-                } else {
-                    final GlobalChunk chunk = JoltPhysicsScene.this.globalChunks.get(key);
-                    this.cached = chunk == null ? null : chunk.data;
-                }
-            }
-            final ChunkSectionData data = this.cached;
-            if (data == null) {
-                return 0;
-            }
-            final int packed = data.get(x & 15, y & 15, z & 15);
-            final int colliderId = ChunkSectionData.colliderIdOf(packed);
-            if (colliderId == 0) {
-                return 0;
-            }
-            final JoltVoxelColliderData entry = JoltPhysicsScene.this.colliderRegistry.get(colliderId - 1);
-            if (entry == null || !entry.isFluid) {
-                return 0;
-            }
-            final int level = ChunkSectionData.fluidLevelOf(packed);
-            return level > 0 ? level : 9;
-        }
-
-        /**
-         * Height of the fluid surface inside a world block (0 = no fluid): a
-         * fluid block under another fluid block is full, otherwise its level
-         * sets the surface (a source block is 8/9 high, as in Minecraft).
-         */
-        double fluidHeight(final int x, final int y, final int z) {
-            final int level = this.fluidAt(x, y, z);
-            if (level == 0) {
-                return 0.0;
-            }
-            if (this.fluidAt(x, y + 1, z) != 0) {
-                return 1.0;
-            }
-            return level >= 9 ? 1.0 : level / 9.0;
-        }
-    }
-
     private boolean isAwake(final SableBody sb) {
         return sb.snapValid ? sb.snapActive : sb.body.isActive();
     }
@@ -3603,12 +2953,15 @@ public final class JoltPhysicsScene {
         final ObjectArrayList<SableBody> active = new ObjectArrayList<>();
         for (final SableBody sb : this.bodyList) {
             if (sb.kind == SableBody.Kind.SUB_LEVEL && sb.buoyancyCount > 0
-                    && !this.creativeDragBodies.contains(sb.joltId) && this.isAwake(sb)) {
+                    && this.isAwake(sb)) {
                 active.add(sb);
             }
         }
         return active;
     }
+    //endregion
+
+    //region Contraption motion
 
     /**
      * Rapier buoyancy (buoyancy.rs), once per game tick: every solid block of a
@@ -3640,7 +2993,7 @@ public final class JoltPhysicsScene {
     private void applyTickBuoyancy() {
         for (final SableBody sb : this.bodyList) {
             // Forces on a sleeping body would accumulate until it wakes up.
-            if (!sb.hasTickBuoyancy || sb.body == null || this.creativeDragBodies.contains(sb.joltId) || !this.isAwake(sb)) {
+            if (!sb.hasTickBuoyancy || sb.body == null || !this.isAwake(sb)) {
                 continue;
             }
             sb.body.addForce((float) sb.tickFx, (float) sb.tickFy, (float) sb.tickFz);
@@ -3783,6 +3136,10 @@ public final class JoltPhysicsScene {
             sb.hasTickBuoyancy = true;
         }
     }
+
+    //endregion
+
+    //region Collision reporting
 
     private void computeBuoyancy() {
         if (this.fluidSections.isEmpty()) {
@@ -3978,17 +3335,6 @@ public final class JoltPhysicsScene {
         }
     }
 
-    private static int floor(final double v) {
-        return (int) Math.floor(v);
-    }
-    //endregion
-
-    //region Contraption motion
-
-    // Reusable objects for updateContraptionMotion (server thread only).
-    private final RVec3 tmpMovePos = new RVec3();
-    private final Quat tmpMoveRot = new Quat();
-
     /**
      * Drives the kinematic bodies of world contraptions to their target pose.
      * Jolt derives the body velocity from the motion, so contacts see the
@@ -4005,16 +3351,6 @@ public final class JoltPhysicsScene {
             this.bi.moveKinematic(sb.joltId, this.tmpMovePos, this.tmpMoveRot, dt);
         }
     }
-
-    //endregion
-
-    //region Collision reporting
-
-    /**
-     * Reused output buffer of {@link #clearCollisions} (server thread only).
-     */
-    private final double[] collisionOut = new double[100 * 15];
-    private int collisionCount;
 
     /**
      * Reads & clears all reported collisions.
@@ -4057,39 +3393,13 @@ public final class JoltPhysicsScene {
         return this.colliderRegistry;
     }
 
-    GlobalChunk globalChunkByBodyId(final int joltId) {
-        return this.globalChunksByBodyId.get(joltId);
-    }
-
     //endregion
 
     //region Block contact callbacks
 
-    /**
-     * A block contact callback recorded during the step; invoked afterwards on
-     * the server thread (callbacks read and edit the world, which must never
-     * happen on a Jolt worker thread or inside the physics update).
-     */
-    private record PendingCallback(JoltVoxelColliderData entry, long blockKey, int x, int y, int z,
-                                   int otherX, int otherY, int otherZ, boolean hasOther,
-                                   double hitX, double hitY, double hitZ, double impactVelocity) {
+    GlobalChunk globalChunkByBodyId(final int joltId) {
+        return this.globalChunksByBodyId.get(joltId);
     }
-
-    /**
-     * Callback result: tangent motion in the block's frame and whether the
-     * contact is removed. Applied to the block's contacts in the next step.
-     */
-    private record CallbackResult(float tanX, float tanY, float tanZ, boolean remove) {
-    }
-
-    private final Object pendingCallbacksLock = new Object();
-    private ObjectArrayList<PendingCallback> pendingCallbacks = new ObjectArrayList<>();
-    /**
-     * Results of the previous step's callbacks, keyed by block position (plot
-     * and world coordinates never overlap). Replaced wholesale between steps;
-     * read by contact callbacks during the update.
-     */
-    private volatile Long2ObjectOpenHashMap<CallbackResult> callbackResults = new Long2ObjectOpenHashMap<>();
 
     private void queueCallback(final PendingCallback callback) {
         synchronized (this.pendingCallbacksLock) {
@@ -4098,8 +3408,6 @@ public final class JoltPhysicsScene {
             }
         }
     }
-
-    private long lastCallbackErrorNanos;
 
     /**
      * Invokes the block contact callbacks recorded during the last step. Must be
@@ -4148,14 +3456,6 @@ public final class JoltPhysicsScene {
         this.callbackResults = results;
     }
 
-    private static long blockKey(final int x, final int y, final int z) {
-        return (((long) x & 0x3FFFFFFL) << 38) | (((long) z & 0x3FFFFFFL) << 12) | ((long) y & 0xFFFL);
-    }
-
-    //endregion
-
-    //region Constraints
-
     /**
      * Whether a constraint side can be built: the static world (no body), or a
      * body with a live native body. Native constraint creation with a missing
@@ -4170,6 +3470,11 @@ public final class JoltPhysicsScene {
 
     public TwoBodyConstraint createConstraint(final TwoBodyConstraintSettings settings, final int joltIdA, final int joltIdB) {
         final TwoBodyConstraint constraint = this.bi.createConstraint(settings, joltIdA, joltIdB);
+        // Solve hard supports after free motors, even when the staff joint
+        // was created last. Otherwise its last impulse can tilt a bearing.
+        if (constraint instanceof HingeConstraint || constraint instanceof FixedConstraint) {
+            constraint.setConstraintPriority(2);
+        }
         this.system.addConstraint(constraint);
         return constraint;
     }
@@ -4180,12 +3485,65 @@ public final class JoltPhysicsScene {
         }
     }
 
+    public void queueFrameChange(JoltGenericConstraintHandle joint) {
+        this.pendingFrames.add(joint);
+    }
+
     public long registerJoint(final JointRecord record) {
         record.id = this.nextJointId.getAndIncrement();
         this.joints.put(record.id, record);
         this.countAttachment(record.joltIdA, 1);
         this.countAttachment(record.joltIdB, 1);
+        // Rapier inserts impulse joints with wake_up=true.
+        this.wakeJointBody(record.joltIdA);
+        this.wakeJointBody(record.joltIdB);
+        if (!record.contactsEnabled) this.changeContactFilter(record, 1);
         return record.id;
+    }
+
+    private void wakeJointBody(int id) {
+        final var body = this.bodiesByJoltId.get(id);
+        if (body != null && body.body != null && !this.isAwake(body)) {
+            this.wakeUpObject(body.runtimeId);
+        }
+    }
+
+    //endregion
+
+    //region Constraints
+
+    public void setJointContacts(JointRecord record, boolean enabled) {
+        if (record.contactsEnabled != enabled) {
+            this.changeContactFilter(record, enabled ? -1 : 1);
+            record.contactsEnabled = enabled;
+        }
+    }
+
+    private void changeContactFilter(JointRecord record, int delta) {
+        changeContactFilter(record.joltIdA, record.joltIdB, delta);
+    }
+
+    private void changeContactFilter(int a, int b, int delta) {
+        // Sable's ground joint is independent of the world terrain colliders.
+        if (a == this.groundBodyId || b == this.groundBodyId) return;
+        final long key = bodyPair(a, b);
+        final int old = this.suppressedContacts.addTo(key, delta);
+        if (old + delta == 0) this.suppressedContacts.remove(key);
+        if (old > 0 && old + delta > 0) return;
+        this.contactListener.setEnableValidate(!this.suppressedContacts.isEmpty());
+        this.refreshContactFilter(a, delta);
+        this.refreshContactFilter(b, delta);
+    }
+
+    private void refreshContactFilter(int id, int delta) {
+        final SableBody body = this.bodiesByJoltId.get(id);
+        if (body == null || body.body == null) return;
+        body.filteredPairs += delta;
+        this.classifyLayer(body);
+        // Cached contacts bypass validation. Re-evaluate them even if both
+        // bodies have stopped moving since the pair was enabled or disabled.
+        this.bi.notifyShapeChanged(id, body.body.getShape().getCenterOfMass(), false, EActivation.Activate);
+        body.snapActive = true;
     }
 
     @Nullable
@@ -4200,6 +3558,7 @@ public final class JoltPhysicsScene {
         }
         this.countAttachment(rec.joltIdA, -1);
         this.countAttachment(rec.joltIdB, -1);
+        if (!rec.contactsEnabled) this.changeContactFilter(rec, -1);
         if (rec.constraint != null) {
             this.removeConstraint(rec.constraint);
             rec.constraint = null;
@@ -4226,7 +3585,7 @@ public final class JoltPhysicsScene {
                 continue;
             }
             rec.constraint.notifyShapeChanged(joltId, delta);
-            // The servo math of six-DOF handles reads the anchors from the settings.
+            // Keep the saved anchors in sync for the next frame change.
             if (rec.genericSettings instanceof final SixDofConstraintSettings settings) {
                 if (rec.joltIdA == joltId) {
                     final RVec3 p = settings.getPosition1();
@@ -4248,18 +3607,14 @@ public final class JoltPhysicsScene {
         }
     }
 
-    //endregion
-
-    //region Ropes
-
     private int createRopePoint(final double x, final double y, final double z, final double pointRadius) {
         final float radius = (float) Math.max(pointRadius, 0.01);
         final BodyCreationSettings bcs = new BodyCreationSettings(
                 this.sharedBoxShape(radius, radius, radius),
                 new RVec3(x, y, z), Quat.sIdentity(), EMotionType.Dynamic, LAYER_ROPE);
-        bcs.setLinearDamping((float) (this.universalDrag + 6.0));
+        bcs.setLinearDamping((float) this.universalDrag);
         bcs.setAngularDamping((float) this.universalDrag);
-        bcs.setInertiaMultiplier(0.0f);
+        bcs.setAllowedDofs(EAllowedDofs.TranslationX | EAllowedDofs.TranslationY | EAllowedDofs.TranslationZ);
         // Rapier averages frictions; Jolt multiplies them under a square root. 0.214
         // reproduces Rapier's rope (0.15) contacts with sub-levels and terrain.
         bcs.setFriction(this.rapierMode ? 0.214f : FRICTION_ROPE);
@@ -4281,8 +3636,6 @@ public final class JoltPhysicsScene {
         return body.getId();
     }
 
-    private final Int2ObjectOpenHashMap<Body> ropePointBodies = new Int2ObjectOpenHashMap<>();
-
     private void destroyRopePoint(final int bodyId) {
         if (this.ropePointBodies.remove(bodyId) == null) {
             return;
@@ -4291,17 +3644,44 @@ public final class JoltPhysicsScene {
         this.bi.destroyBody(bodyId);
     }
 
-    private DistanceConstraint createRopeJoint(final int joltIdA, final int joltIdB, final double length) {
+    private void removeRopeJoint(RopeSegment segment) {
+        removeConstraint(segment.damper);
+        removeConstraint(segment.spring);
+        removeConstraint(segment.limit);
+    }
+
+    private RopeSegment createRopeJoint(final int joltIdA, final int joltIdB, final double length) {
         final DistanceConstraintSettings settings = new DistanceConstraintSettings();
+        settings.setSpace(EConstraintSpace.LocalToBodyCom);
         settings.setPoint1(RVec3.sZero());
         settings.setPoint2(RVec3.sZero());
         settings.setMinDistance(0.0f);
         settings.setMaxDistance((float) length);
         final SpringSettings spring = settings.getLimitsSpringSettings();
         spring.setMode(ESpringMode.FrequencyAndDamping);
-        spring.setFrequency(30.0f);
-        spring.setDamping(1.0f);
-        return (DistanceConstraint) this.createConstraint(settings, joltIdA, joltIdB);
+        // Effective Jolt settings for the 120 Hz integration step. Rapier
+        // integrates between solver iterations and anticipates the taut limit.
+        // A soft limit here loses the initial impulse when the winch retracts.
+        spring.setFrequency(this.rapierMode ? 135.0f : 30.0f);
+        spring.setDamping(this.rapierMode ? 1.5f : 1.0f);
+        final var limit = (DistanceConstraint) this.createConstraint(settings, joltIdA, joltIdB);
+        if (this.rapierMode) limit.setNumVelocityStepsOverride(Math.min(255, this.configuredVelocitySteps));
+
+        // Sable's rope also tries to recover its rest length when slack.
+        settings.setMinDistance((float) length);
+        spring.setMode(ESpringMode.MassNormalizedStiffnessAndDamping).setStiffness(150).setDamping(10);
+        final var rest = (DistanceConstraint) this.createConstraint(settings, joltIdA, joltIdB);
+
+        // Dampen relative motion only. Uniform translation must not lose momentum.
+        final var damping = new SixDofConstraintSettings();
+        damping.setSpace(EConstraintSpace.LocalToBodyCom);
+        final var damper = (SixDofConstraint) this.createConstraint(damping, joltIdA, joltIdB);
+        for (var axis : new EAxis[]{EAxis.TranslationX, EAxis.TranslationY, EAxis.TranslationZ}) {
+            damper.getMotorSettings(axis).getSpringSettings()
+                    .setMode(ESpringMode.MassNormalizedStiffnessAndDamping).setStiffness(0).setDamping(18);
+            damper.setMotorState(axis, EMotorState.PositionAndVelocity);
+        }
+        return new RopeSegment(limit, rest, damper);
     }
 
     public long createRope(final double pointRadius, final double firstJointLength, final double[] points, final int pointCount) {
@@ -4339,8 +3719,8 @@ public final class JoltPhysicsScene {
         if (strand.end != null) {
             this.removeRopeAttachment(strand.end);
         }
-        for (final DistanceConstraint joint : strand.joints) {
-            this.removeConstraint(joint);
+        for (final RopeSegment joint : strand.joints) {
+            this.removeRopeJoint(joint);
         }
         for (final int point : strand.points) {
             this.destroyRopePoint(point);
@@ -4350,8 +3730,13 @@ public final class JoltPhysicsScene {
     private void removeRopeAttachment(final RopeAttachment attachment) {
         this.removeConstraint(attachment.constraint);
         attachment.constraint = null;
+        this.changeContactFilter(attachment.mountJoltId, attachment.pointJoltId, -1);
         this.countAttachment(attachment.mountJoltId, -1);
     }
+
+    //endregion
+
+    //region Ropes
 
     public double[] queryRope(final long ropeId) {
         final RopeStrand strand = this.ropes.get(ropeId);
@@ -4379,7 +3764,7 @@ public final class JoltPhysicsScene {
             return;
         }
         strand.firstJointLength = length;
-        strand.joints.get(0).setDistance(0.0f, (float) length);
+        strand.joints.get(0).setLength((float) length);
     }
 
     public void addRopePointAtStart(final long ropeId, final double x, final double y, final double z) {
@@ -4392,7 +3777,7 @@ public final class JoltPhysicsScene {
             return;
         }
         if (!strand.joints.isEmpty()) {
-            strand.joints.get(0).setDistance(0.0f, 1.0f);
+            strand.joints.get(0).setLength(1.0f);
         }
         if (!strand.points.isEmpty()) {
             strand.joints.add(0, this.createRopeJoint(bodyId, strand.points.getInt(0), strand.firstJointLength));
@@ -4415,13 +3800,18 @@ public final class JoltPhysicsScene {
             strand.start = null;
         }
         final int point = strand.points.removeInt(0);
+        if (strand.points.isEmpty() && strand.end != null) {
+            // With one point left both attachment slots refer to the same body.
+            this.removeRopeAttachment(strand.end);
+            strand.end = null;
+        }
         if (!strand.joints.isEmpty()) {
-            this.removeConstraint(strand.joints.remove(0));
+            this.removeRopeJoint(strand.joints.remove(0));
         }
         this.destroyRopePoint(point);
 
         if (!strand.joints.isEmpty()) {
-            strand.joints.get(0).setDistance(0.0f, (float) strand.firstJointLength);
+            strand.joints.get(0).setLength((float) strand.firstJointLength);
         }
     }
 
@@ -4462,6 +3852,10 @@ public final class JoltPhysicsScene {
 
         final RopeAttachment attachment = new RopeAttachment();
         attachment.mountJoltId = mountBody;
+        attachment.pointJoltId = ropeBody;
+        // The anchor may be inside a solid block. Its contact solver would
+        // otherwise push the endpoint out against the point constraint.
+        this.changeContactFilter(mountBody, ropeBody, 1);
         attachment.x = x;
         attachment.y = y;
         attachment.z = z;
@@ -4481,70 +3875,562 @@ public final class JoltPhysicsScene {
         }
     }
 
-    //endregion
-
-    //region Config
-
     public void configSolverIterations(final int solverIterations, final int pgsIterations) {
         if (this.disposed) {
             return;
         }
-        // clamped to the minimums that keep dragged bodies from sinking into walls
+        this.rapierSolverIterations = Math.max(1, solverIterations);
         this.configuredVelocitySteps = Math.max(10, solverIterations);
         this.configuredPositionSteps = Math.max(4, pgsIterations);
-        final var settings = this.system.getPhysicsSettings();
-        settings.setNumVelocitySteps(this.reducedSolverApplied ? Math.max(5, this.configuredVelocitySteps / 2) : this.configuredVelocitySteps);
-        settings.setNumPositionSteps(this.reducedSolverApplied ? Math.max(2, this.configuredPositionSteps / 2) : this.configuredPositionSteps);
-        this.system.setPhysicsSettings(settings);
+        for (var joint : this.joints.values()) {
+            if (joint.fullSolverIterations) useFullSolverIterations(joint);
+        }
+        if (this.rapierMode) {
+            for (var rope : this.ropes.values()) {
+                for (var segment : rope.joints) {
+                    segment.limit.setNumVelocityStepsOverride(Math.min(255, this.configuredVelocitySteps));
+                }
+            }
+        }
+        this.applySolverSettings();
     }
 
-    //endregion
-
-    private static int unpackChunkX(final long key) {
-        return (int) (key >> 42);
-    }
-
-    private static int unpackChunkY(final long key) {
-        return (int) ((key << 44) >> 44);
-    }
-
-    private static int unpackChunkZ(final long key) {
-        return (int) ((key << 22) >> 42);
+    public void useFullSolverIterations(JointRecord joint) {
+        joint.fullSolverIterations = true;
+        joint.constraint.setNumVelocityStepsOverride(Math.min(255, this.configuredVelocitySteps));
     }
 
     /**
-     * Per-thread cache of native body addresses to Java wrappers for the contact
-     * listener. A {@code Body} wrapper is stateless (every method re-reads through
-     * the stored address) and the native address is stable for the body's lifetime,
-     * so the cache is exact; each fresh wrapper otherwise costs 3 heap objects
-     * per contact callback. Manifold/settings addresses are callback-scoped
-     * temporaries and must NOT be cached.
+     * Convert Jolt's last internal step (body B) to Rapier's last solver increment (body A).
      */
-    private static final ThreadLocal<it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<Body>> BODY_WRAPPER_CACHE =
-            ThreadLocal.withInitial(it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap::new);
-
-    private static Body wrapContactBody(final long bodyVa) {
-        final var cache = BODY_WRAPPER_CACHE.get();
-        Body wrapper = cache.get(bodyVa);
-        if (wrapper == null) {
-            wrapper = new Body(bodyVa);
-            cache.put(bodyVa, wrapper);
-            if (cache.size() > 4096) {
-                // Bound entries churned by short-lived bodies (rope points);
-                // repopulates lazily and stays correct (address-keyed).
-                cache.clear();
-            }
-        }
-        return wrapper;
+    public double jointImpulseScale() {
+        return -(double) this.collisionSteps / this.rapierSolverIterations;
     }
 
-    private long lastListenerErrorNanos;
+    private void applySolverSettings() {
+        // Share the configured iteration budget between internal integration steps.
+        final int divisor = this.reducedSolverApplied ? 2 : this.collisionSteps;
+        final var settings = this.system.getPhysicsSettings();
+        settings.setNumVelocitySteps(Math.max(5, Math.ceilDiv(this.configuredVelocitySteps, divisor)));
+        settings.setNumPositionSteps(Math.max(2, Math.ceilDiv(this.configuredPositionSteps, divisor)));
+        this.system.setPhysicsSettings(settings);
+    }
 
     private void logListenerFailure(final Throwable t) {
         final long now = System.nanoTime();
         if (now - this.lastListenerErrorNanos > 5_000_000_000L) {
             this.lastListenerErrorNanos = now;
             Sable.LOGGER.error("[SableJolt] contact listener failed", t);
+        }
+    }
+
+    private static final class BoxKey {
+        private float hx;
+        private float hy;
+        private float hz;
+
+        private BoxKey() {
+            this(0, 0, 0);
+        }
+
+        private BoxKey(final float hx, final float hy, final float hz) {
+            this.hx = hx;
+            this.hy = hy;
+            this.hz = hz;
+        }
+
+        private BoxKey set(final float hx, final float hy, final float hz) {
+            this.hx = hx;
+            this.hy = hy;
+            this.hz = hz;
+            return this;
+        }
+
+        @Override
+        public boolean equals(final Object obj) {
+            if (obj == this) return true;
+            if (!(obj instanceof final BoxKey that)) return false;
+            return this.hx == that.hx &&
+                    this.hy == that.hy &&
+                    this.hz == that.hz;
+        }
+
+        @Override
+        public int hashCode() {
+            int result = Float.floatToRawIntBits(this.hx);
+            result = 31 * result + Float.floatToRawIntBits(this.hy);
+            result = 31 * result + Float.floatToRawIntBits(this.hz);
+            return result;
+        }
+
+        @Override
+        public String toString() {
+            return "BoxKey[hx=" + this.hx + ", hy=" + this.hy + ", hz=" + this.hz + ']';
+        }
+    }
+
+    /**
+     * One collision leaf: a box of the block at (bx, by, bz). Coordinates are in
+     * the owner's block space (plot or contraption-local), world space for terrain.
+     *
+     * @param owner The body the block belongs to; null for terrain.
+     */
+        public record Child(int bx, int by, int bz, int colliderId, @Nullable SableBody owner) {
+    }
+
+    /**
+     * The built shape of one 16³ section of a body. The shape's local origin is
+     * placed at (ox, oy, oz) in the body's block space, so the section never has
+     * to be rebuilt when the body's center of mass moves.
+     *
+     * @param ref      Keeps a created static compound alive while cached.
+     * @param leafBits Sub-shape ID bits of the section compound; 0 for a single leaf.
+     * @param blocks   Unique solid blocks (x, y, z triples) and their buoyancy volume factor.
+     * @param special  Holds blocks with special contact behavior (friction, restitution, callbacks).
+     */
+        record BodySection(long key, ConstShape shape, @Nullable ShapeRefC ref, double ox, double oy, double oz,
+                           Child[] children, int leafBits, int[] blocks, float[] volumes, boolean special) {
+
+        @Nullable
+            Child leaf(final int relativeId) {
+                if (this.leafBits == 0) {
+                    return this.children.length == 1 ? this.children[0] : null;
+                }
+                final int j = relativeId & ((1 << this.leafBits) - 1);
+                return j < this.children.length ? this.children[j] : null;
+            }
+        }
+
+    /**
+     * Bookkeeping for a single rigid body managed by this scene.
+     */
+    public static final class SableBody {
+        public final Kind kind;
+        public final int runtimeId;
+        /**
+         * Every collision leaf, flattened in section order.
+         */
+        public final ObjectArrayList<Child> children = new ObjectArrayList<>();
+        /**
+         * Own chunk store of kinematic contraptions (they have no plot java-side).
+         */
+        public final Long2ObjectOpenHashMap<ChunkSectionData> chunks = new Long2ObjectOpenHashMap<>();
+        public final Vector3d centerOfMass = new Vector3d();
+        /**
+         * Contraption pose: block-space position of its center of mass in the
+         * mount (world space when unmounted) and orientation relative to it.
+         */
+        public final Vector3d relPos = new Vector3d();
+        public final Quaterniond relRot = new Quaterniond(1.0, 0.0, 0.0, 0.0);
+        /**
+         * Contraption velocities in its own frame (Rapier "fake velocities").
+         */
+        public final Vector3d linVel = new Vector3d();
+        public final Vector3d angVel = new Vector3d();
+        // Section cache (see rebuildShape)
+        final Long2ObjectOpenHashMap<BodySection> sections = new Long2ObjectOpenHashMap<>();
+        /**
+         * Plot sections this sub-level owns in the shared chunk store.
+         */
+        final LongOpenHashSet ownedSections = new LongOpenHashSet();
+        final LongOpenHashSet dirtySections = new LongOpenHashSet();
+        /**
+         * Contraptions embedded in this sub-level's compound.
+         */
+        final ObjectArrayList<SableBody> mountedContraptions = new ObjectArrayList<>(0);
+        final Matrix3d appliedInertia = new Matrix3d();
+        /**
+         * Native body id; 0 while the body has no native body (body limit
+         * reached, or a contraption embedded in its mount's compound).
+         */
+        public int joltId;
+        /**
+         * The Java wrapper of the native body, kept alive for the body's lifetime.
+         * {@code new Body(long)} takes a virtual address, not a body ID, so the
+         * wrapper from {@code createBody} must be retained instead of reconstructed.
+         */
+        public Body body;
+        /**
+         * The assembled parent compound (sections, then embedded contraptions).
+         */
+        public MutableCompoundShape shape;
+        public int minX;
+        public int minY;
+        public int minZ;
+        public int maxX;
+        public int maxY;
+        public int maxZ;
+        public boolean hasBounds;
+        // Kinematic contraptions
+        public int mountId = -1;
+        int listIndex = -1;
+        /**
+         * Current object layer of the native body.
+         */
+        int layer = LAYER_MOVING;
+        boolean boundsDirty = true;
+        boolean parentDirty = true;
+        BodySection[] assembled = NO_SECTIONS;
+        SableBody[] embedded = NO_BODIES;
+        int parentBits;
+        int leafCount;
+        /**
+         * Contacts must always reach the listener: special blocks or mounted contraptions.
+         */
+        boolean layerSpecial;
+        /**
+         * Upper bound of the distance from the center of mass to any block.
+         */
+        float boundRadius = 1.0f;
+        double shapeComX;
+        double shapeComY;
+        double shapeComZ;
+        // Unique solid blocks for buoyancy (x, y, z triples).
+        int[] buoyancyBlocks = NO_INTS;
+        float[] buoyancyVolumes = NO_FLOATS;
+        int buoyancyCount;
+        // Per-tick buoyancy of the Rapier model, applied every substep.
+        boolean hasTickBuoyancy;
+        double tickFx;
+        double tickFy;
+        double tickFz;
+        double tickTx;
+        double tickTy;
+        double tickTz;
+        /**
+         * Whether this contraption is currently part of its mount's compound.
+         */
+        boolean embeddedInMount;
+        /**
+         * Activate the body at the next compound assembly (mounted contraptions changed).
+         */
+        boolean wakeOnAssemble;
+
+        /**
+         * Joints and rope attachments using this body (skips the scan on COM shifts).
+         */
+        int attachmentCount;
+        int filteredPairs;
+
+        // Last applied mass properties (re-applied if the native body is created late).
+        double appliedMass = Double.NaN;
+        // Batch-read body state (see refreshBodySnapshot). Served while
+        // snapValid (sleeping bodies keep theirs); otherwise direct JNI reads
+        // are used instead. Also holds the last known good pose.
+        boolean snapValid;
+        boolean snapQueued;
+        long snapGen;
+        double snapX;
+        double snapY;
+        double snapZ;
+        double snapComX;
+        double snapComY;
+        double snapComZ;
+        float snapQx;
+        float snapQy;
+        float snapQz;
+        float snapQw = 1.0f;
+        float snapVx;
+        float snapVy;
+        float snapVz;
+        float snapAx;
+        float snapAy;
+        float snapAz;
+        /**
+         * Awake as of the last snapshot; set eagerly when this scene activates
+         * the body between steps.
+         */
+        boolean snapActive = true;
+        // Kept for the benchmarks; the section cache replaced the full-rebuild
+        // dedup and throttle.
+        long rebuiltDataVersion = -1;
+        long lastShapeRebuildNanos;
+        public SableBody(final Kind kind, final int runtimeId) {
+            this.kind = kind;
+            this.runtimeId = runtimeId;
+        }
+
+        public boolean contains(final int x, final int y, final int z) {
+            return this.hasBounds
+                    && x >= this.minX && x <= this.maxX
+                    && y >= this.minY && y <= this.maxY
+                    && z >= this.minZ && z <= this.maxZ;
+        }
+
+        /**
+         * Resolves a contact sub-shape ID to its leaf. The ID is decoded
+         * arithmetically: the parent compound contributes the low
+         * {@code parentBits} (child index), the section compound the next
+         * {@code leafBits} (leaf index); embedded contraptions recurse.
+         */
+        @Nullable
+        public Child childAt(final int subShapeId) {
+            final BodySection[] secs = this.assembled;
+            final SableBody[] emb = this.embedded;
+            final int n = secs.length + emb.length;
+            if (n == 0) {
+                return null;
+            }
+            final int pb = this.parentBits;
+            final int index = pb == 0 ? 0 : subShapeId & ((1 << pb) - 1);
+            final int rest = subShapeId >>> pb;
+            if (index < secs.length) {
+                return secs[index].leaf(rest);
+            }
+            final int k = index - secs.length;
+            return k < emb.length ? emb[k].childAt(rest) : null;
+        }
+
+        public enum Kind {SUB_LEVEL, BOX, CONTRAPTION}
+    }
+
+    //endregion
+
+    //region Config
+
+    public static final class GlobalChunk {
+        final int cx;
+        final int cy;
+        final int cz;
+        ChunkSectionData data;
+        int joltId;
+
+        /**
+         * The Java wrapper of the native body; must stay referenced for the body's
+         * whole lifetime.
+         */
+        Body body;
+
+        /**
+         * Section shape, local to the section's minimum corner (the static body
+         * sits there; world-absolute float offsets lose precision far from spawn).
+         */
+        ConstShape shape;
+
+        Child[] children = NO_CHILDREN;
+        int leafBits;
+        /**
+         * Holds blocks with special contact behavior (friction, restitution, callbacks).
+         */
+        boolean special;
+        boolean layerSpecial;
+
+        GlobalChunk(final int cx, final int cy, final int cz, final ChunkSectionData data) {
+            this.cx = cx;
+            this.cy = cy;
+            this.cz = cz;
+            this.data = data;
+        }
+
+        @Nullable
+        Child childAt(final int subShapeId) {
+            final Child[] c = this.children;
+            if (c.length == 0) {
+                return null;
+            }
+            if (this.leafBits == 0) {
+                return c[0];
+            }
+            final int j = subShapeId & ((1 << this.leafBits) - 1);
+            return j < c.length ? c[j] : null;
+        }
+    }
+
+    public static final class JointRecord {
+        public long id;
+        public Constraint constraint;
+        public int joltIdA = -1;
+        public int joltIdB = -1;
+        public boolean contactsEnabled = true;
+        public TwoBodyConstraintSettings genericSettings;
+        private boolean fullSolverIterations;
+    }
+
+    public static final class RopeAttachment {
+        public Constraint constraint;
+        int mountJoltId;
+        int pointJoltId;
+        double x;
+        double y;
+        double z;
+    }
+
+    public static final class RopeStrand {
+        final IntArrayList points = new IntArrayList();
+        final ObjectArrayList<RopeSegment> joints = new ObjectArrayList<>();
+        double pointRadius;
+        double firstJointLength;
+        @Nullable RopeAttachment start;
+        @Nullable RopeAttachment end;
+    }
+
+    //endregion
+
+    /**
+     * Reusable destination for {@link #getPose} writes; avoids per-read allocations.
+     */
+    public static class PoseCache {
+        public double p1;
+        public double p2;
+        public double p3;
+        public double p4;
+        public double p5;
+        public double p6;
+        public double p7;
+    }
+
+    /**
+     * Reusable per-thread leaf accumulator for {@link #buildBodySection}:
+     * flat primitive arrays instead of one {@code Vec3} + list node per leaf.
+     * A 16³ section holds at most a few thousand leaves; the arrays grow once
+     * per thread and are reused by every later section.
+     */
+    private static final class SectionScratch {
+        float[] ox = new float[256];
+        float[] oy = new float[256];
+        float[] oz = new float[256];
+        ConstShape[] shapes = new ConstShape[256];
+        Child[] children = new Child[256];
+        int count;
+        int[] blocks = new int[768];
+        float[] volumes = new float[256];
+        int blockCount;
+
+        void ensure(final int needed) {
+            if (needed <= this.ox.length) {
+                return;
+            }
+            int cap = this.ox.length;
+            while (cap < needed) {
+                cap <<= 1;
+            }
+            this.ox = Arrays.copyOf(this.ox, cap);
+            this.oy = Arrays.copyOf(this.oy, cap);
+            this.oz = Arrays.copyOf(this.oz, cap);
+            this.shapes = Arrays.copyOf(this.shapes, cap);
+            this.children = Arrays.copyOf(this.children, cap);
+        }
+
+        void ensureBlocks(final int needed) {
+            if (needed <= this.volumes.length) {
+                return;
+            }
+            int cap = this.volumes.length;
+            while (cap < needed) {
+                cap <<= 1;
+            }
+            this.blocks = Arrays.copyOf(this.blocks, cap * 3);
+            this.volumes = Arrays.copyOf(this.volumes, cap);
+        }
+
+        void releaseRefs() {
+            // Do not pin native shapes between rebuilds.
+            Arrays.fill(this.shapes, 0, this.count, null);
+            Arrays.fill(this.children, 0, this.count, null);
+            this.count = 0;
+            this.blockCount = 0;
+        }
+    }
+
+    /**
+     * Growable float triple list (terrain leaf offsets).
+     */
+    private static final class FloatArrayCollector {
+        private float[] data = new float[96];
+        private int size;
+
+        void add(final float x, final float y, final float z) {
+            if (this.size + 3 > this.data.length) {
+                this.data = Arrays.copyOf(this.data, this.data.length * 2);
+            }
+            this.data[this.size++] = x;
+            this.data[this.size++] = y;
+            this.data[this.size++] = z;
+        }
+
+        float[] array() {
+            return this.data;
+        }
+    }
+
+    /**
+     * A block contact callback recorded during the step; invoked afterwards on
+     * the server thread (callbacks read and edit the world, which must never
+     * happen on a Jolt worker thread or inside the physics update).
+     */
+    private record PendingCallback(JoltVoxelColliderData entry, long blockKey, int x, int y, int z,
+                                   int otherX, int otherY, int otherZ, boolean hasOther,
+                                   double hitX, double hitY, double hitZ, double impactVelocity) {
+    }
+
+    /**
+     * Callback result: tangent motion in the block's frame and whether the
+     * contact is removed. Applied to the block's contacts in the next step.
+     */
+    private record CallbackResult(float tanX, float tanY, float tanZ, boolean remove) {
+    }
+
+    private record RopeSegment(DistanceConstraint limit, DistanceConstraint spring, SixDofConstraint damper) {
+        void setLength(float length) {
+            limit.setDistance(0, length);
+            spring.setDistance(length, length);
+        }
+    }
+
+    /**
+     * Fluid lookup with a one-section cache (per call site).
+     */
+    private final class FluidProbe {
+        private long cachedKey = Long.MIN_VALUE;
+        @Nullable
+        private ChunkSectionData cached;
+
+        /**
+         * Returns the fluid level of a world block: 0 = none, 1..8 = level,
+         * 9 = full (source / level not uploaded).
+         */
+        int fluidAt(final int x, final int y, final int z) {
+            final long key = ChunkSectionData.packSectionPos(x >> 4, y >> 4, z >> 4);
+            if (key != this.cachedKey) {
+                this.cachedKey = key;
+                if (!JoltPhysicsScene.this.fluidSections.contains(key)) {
+                    this.cached = null;
+                } else {
+                    final GlobalChunk chunk = JoltPhysicsScene.this.globalChunks.get(key);
+                    this.cached = chunk == null ? null : chunk.data;
+                }
+            }
+            final ChunkSectionData data = this.cached;
+            if (data == null) {
+                return 0;
+            }
+            final int packed = data.get(x & 15, y & 15, z & 15);
+            final int colliderId = ChunkSectionData.colliderIdOf(packed);
+            if (colliderId == 0) {
+                return 0;
+            }
+            final JoltVoxelColliderData entry = JoltPhysicsScene.this.colliderRegistry.get(colliderId - 1);
+            if (entry == null || !entry.isFluid) {
+                return 0;
+            }
+            final int level = ChunkSectionData.fluidLevelOf(packed);
+            return level > 0 ? level : 9;
+        }
+
+        /**
+         * Height of the fluid surface inside a world block (0 = no fluid): a
+         * fluid block under another fluid block is full, otherwise its level
+         * sets the surface (a source block is 8/9 high, as in Minecraft).
+         */
+        double fluidHeight(final int x, final int y, final int z) {
+            final int level = this.fluidAt(x, y, z);
+            if (level == 0) {
+                return 0.0;
+            }
+            if (this.fluidAt(x, y + 1, z) != 0) {
+                return 1.0;
+            }
+            return level >= 9 ? 1.0 : level / 9.0;
         }
     }
 
@@ -4555,6 +4441,53 @@ public final class JoltPhysicsScene {
      * reads scene state and never throws into native code.
      */
     private final class SceneContactListener extends FilteredContactListener {
+
+        private final ThreadLocal<double[]> velScratch = ThreadLocal.withInitial(() -> new double[6]);
+
+        private static boolean isContraptionBlock(@Nullable final Child c) {
+            return c != null && c.owner != null && c.owner.kind == SableBody.Kind.CONTRAPTION;
+        }
+
+        private static float frictionOf(@Nullable final SableBody sb, @Nullable final GlobalChunk gc, @Nullable final Child c) {
+            if (gc != null) {
+                return FRICTION_TERRAIN_RAPIER;
+            }
+            if (sb == null) {
+                return FRICTION_ROPE;
+            }
+            if (isContraptionBlock(c) || sb.kind == SableBody.Kind.CONTRAPTION) {
+                return FRICTION_CONTRAPTION;
+            }
+            return sb.kind == SableBody.Kind.BOX ? FRICTION_BOX : FRICTION_SUB_LEVEL;
+        }
+
+        /**
+         * World-space velocity of a body (snapshot of the last step) at a point.
+         */
+        private static void velocityAt(@Nullable final SableBody sb, final double px, final double py, final double pz,
+                                       final double[] out, final int offset) {
+            if (sb == null || sb.body == null) {
+                out[offset] = out[offset + 1] = out[offset + 2] = 0.0;
+                return;
+            }
+            final double rx = px - sb.snapComX, ry = py - sb.snapComY, rz = pz - sb.snapComZ;
+            out[offset] = sb.snapVx + sb.snapAy * rz - sb.snapAz * ry;
+            out[offset + 1] = sb.snapVy + sb.snapAz * rx - sb.snapAx * rz;
+            out[offset + 2] = sb.snapVz + sb.snapAx * ry - sb.snapAy * rx;
+        }
+
+        @Override
+        public int onContactValidate(long body1Va, long body2Va, double x, double y, double z, long resultVa) {
+            try {
+                long pair = bodyPair(wrapContactBody(body1Va).getId(), wrapContactBody(body2Va).getId());
+                if (suppressedContacts.containsKey(pair)) {
+                    return ValidateResult.RejectAllContactsForThisBodyPair.ordinal();
+                }
+            } catch (Throwable t) {
+                logListenerFailure(t);
+            }
+            return ValidateResult.AcceptAllContactsForThisBodyPair.ordinal();
+        }
 
         @Override
         public void onContactAdded(final long body1Va, final long body2Va, final long manifoldVa, final long settingsVa) {
@@ -4598,16 +4531,6 @@ public final class JoltPhysicsScene {
 
             final ContactManifold manifold = new ContactManifold(manifoldVa);
             final ContactSettings settings = new ContactSettings(settingsVa);
-
-            // Deepest-penetration tracking for creatively dragged bodies: the
-            // end-of-step push-out keeps the wand from grinding them into the
-            // terrain faster than the solver can recover.
-            if (sb1 != null && scene.creativeDragBodies.contains(sb1.joltId)) {
-                this.accumulateDragPenetration(sb1, body1, manifold, true);
-            }
-            if (sb2 != null && scene.creativeDragBodies.contains(sb2.joltId)) {
-                this.accumulateDragPenetration(sb2, body2, manifold, false);
-            }
 
             final Child c1 = sb1 != null ? sb1.childAt(manifold.getSubShapeId1()) : gc1 != null ? gc1.childAt(manifold.getSubShapeId1()) : null;
             final Child c2 = sb2 != null ? sb2.childAt(manifold.getSubShapeId2()) : gc2 != null ? gc2.childAt(manifold.getSubShapeId2()) : null;
@@ -4660,74 +4583,6 @@ public final class JoltPhysicsScene {
                 this.report(sb1, sb2, c1, c2, body1, body2, nx, ny, nz);
             }
         }
-
-        private static boolean isContraptionBlock(@Nullable final Child c) {
-            return c != null && c.owner != null && c.owner.kind == SableBody.Kind.CONTRAPTION;
-        }
-
-        private static float frictionOf(@Nullable final SableBody sb, @Nullable final GlobalChunk gc, @Nullable final Child c) {
-            if (gc != null) {
-                return FRICTION_TERRAIN_RAPIER;
-            }
-            if (sb == null) {
-                return FRICTION_ROPE;
-            }
-            if (isContraptionBlock(c) || sb.kind == SableBody.Kind.CONTRAPTION) {
-                return FRICTION_CONTRAPTION;
-            }
-            return sb.kind == SableBody.Kind.BOX ? FRICTION_BOX : FRICTION_SUB_LEVEL;
-        }
-
-        /**
-         * Records the deepest contact penetration of a dragged body this step.
-         * The manifold normal moves body 2 out of collision, so it is flipped
-         * for body 1; the result is additionally verified against the
-         * contact-to-COM direction so a wrong convention can never push the
-         * body deeper.
-         */
-        private void accumulateDragPenetration(final SableBody dragged, final Body self,
-                                               final ContactManifold manifold, final boolean isFirst) {
-            final float depth = manifold.getPenetrationDepth();
-            if (depth <= 0.0f || depth <= dragged.dragPenDepth) {
-                return;
-            }
-            final Vec3 n = manifold.getWorldSpaceNormal();
-            double nx = n.getX(), ny = n.getY(), nz = n.getZ();
-            if (isFirst) {
-                nx = -nx;
-                ny = -ny;
-                nz = -nz;
-            }
-            final RVec3 com = self.getCenterOfMassPosition();
-            final RVec3 base = manifold.getBaseOffset();
-            final double ox = com.xx() - base.xx(), oy = com.yy() - base.yy(), oz = com.zz() - base.zz();
-            if (nx * ox + ny * oy + nz * oz < 0.0) {
-                nx = -nx;
-                ny = -ny;
-                nz = -nz;
-            }
-            dragged.dragPenDepth = depth;
-            dragged.dragPenNx = nx;
-            dragged.dragPenNy = ny;
-            dragged.dragPenNz = nz;
-        }
-
-        /**
-         * World-space velocity of a body (snapshot of the last step) at a point.
-         */
-        private static void velocityAt(@Nullable final SableBody sb, final double px, final double py, final double pz,
-                                       final double[] out, final int offset) {
-            if (sb == null || sb.body == null) {
-                out[offset] = out[offset + 1] = out[offset + 2] = 0.0;
-                return;
-            }
-            final double rx = px - sb.snapComX, ry = py - sb.snapComY, rz = pz - sb.snapComZ;
-            out[offset] = sb.snapVx + sb.snapAy * rz - sb.snapAz * ry;
-            out[offset + 1] = sb.snapVy + sb.snapAz * rx - sb.snapAx * rz;
-            out[offset + 2] = sb.snapVz + sb.snapAx * ry - sb.snapAy * rx;
-        }
-
-        private final ThreadLocal<double[]> velScratch = ThreadLocal.withInitial(() -> new double[6]);
 
         /**
          * Records a block contact callback for the server thread and applies the
@@ -4862,11 +4717,6 @@ public final class JoltPhysicsScene {
 
         private void report(@Nullable final SableBody sb1, @Nullable final SableBody sb2, @Nullable final Child c1, @Nullable final Child c2,
                             final Body body1, final Body body2, final double nx, final double ny, final double nz) {
-            // No collision damage while god-dragging.
-            if ((sb1 != null && JoltPhysicsScene.this.creativeDragBodies.contains(sb1.joltId))
-                    || (sb2 != null && JoltPhysicsScene.this.creativeDragBodies.contains(sb2.joltId))) {
-                return;
-            }
             final JoltPhysicsScene scene = JoltPhysicsScene.this;
 
             // contact point approximated by the involved block center (body-local, relative to the COM)

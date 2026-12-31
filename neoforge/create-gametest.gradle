@@ -1,0 +1,36 @@
+// Published NeoForge bundles, used only by -PcreateMods. Aeronautics bundles
+// Simulated and Offroad. Do not install duplicate standalone copies.
+configurations {
+    createTestMods {
+        canBeConsumed = false
+        transitive = false
+    }
+}
+repositories {
+    exclusiveContent {
+        forRepository {
+            ivy {
+                name = 'ModrinthGameTests'
+                url = 'https://cdn.modrinth.com/data'
+                patternLayout { artifact '[organisation]/versions/[revision]/[artifact].[ext]' }
+                metadataSources { artifact() }
+            }
+        }
+        filter { includeGroup 'LNytGWDc'; includeGroup 'oWaK0Q19'; includeGroup 'VeDZqxHa' }
+    }
+}
+dependencies {
+    createTestMods 'LNytGWDc:create-1.21.1-6.0.10:UjX6dr61@jar'
+    createTestMods 'oWaK0Q19:create-aeronautics-bundled-1.21.1-1.3.2:44pLdPGg@jar'
+    createTestMods 'VeDZqxHa:loconautics-0.1.5BETA:dG5XuXq7@jar'
+}
+
+tasks.register('extractCreateTestApi', Sync) {
+    from({ configurations.createTestMods.collect { zipTree(it) } }) {
+        include 'META-INF/jarjar/ponder-*.jar', 'META-INF/jarjar/Registrate-*.jar',
+                'META-INF/jarjar/*offroad-*.jar', 'META-INF/jarjar/*simulated-*.jar'
+        eachFile { it.path = it.name }
+        includeEmptyDirs = false
+    }
+    into layout.buildDirectory.dir('gameTest/createApi')
+}

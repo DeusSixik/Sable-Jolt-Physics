@@ -4,7 +4,6 @@ import dev.ryanhcode.sable.api.block.BlockSubLevelCollisionShape;
 import dev.ryanhcode.sable.api.block.BlockWithSubLevelCollisionCallback;
 import dev.ryanhcode.sable.api.physics.callback.BlockSubLevelCollisionCallback;
 import dev.ryanhcode.sable.api.physics.collider.SableCollisionContext;
-import dev.ryanhcode.sable.companion.math.JOMLConversion;
 import dev.ryanhcode.sable.physics.chunk.VoxelNeighborhoodState;
 import dev.ryanhcode.sable.physics.config.block_properties.PhysicsBlockPropertyHelper;
 import net.minecraft.Util;
@@ -15,7 +14,6 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.shapes.VoxelShape;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
-import org.joml.Vector3d;
 
 import java.util.Objects;
 import java.util.function.Function;
@@ -26,8 +24,8 @@ import java.util.function.Function;
  */
 public class JoltVoxelColliderBakery {
     private final @NotNull PhysicsColliderBlockGetter level;
-    private final Function<BlockState, JoltVoxelColliderData> blockPhysicsDataBuilder = Util.memoize(this::buildPhysicsDataForBlock);
     private final JoltVoxelColliderData.Registry registry;
+    private final Function<BlockState, JoltVoxelColliderData> blockPhysicsDataBuilder = Util.memoize(this::buildPhysicsDataForBlock);
 
     public JoltVoxelColliderBakery(@NotNull final BlockGetter blockGetter, @NotNull final JoltVoxelColliderData.Registry registry) {
         this.level = new PhysicsColliderBlockGetter(blockGetter);
@@ -48,7 +46,7 @@ public class JoltVoxelColliderBakery {
         final JoltVoxelColliderData entry = this.registry.create(friction, volume, restitution, liquid, callback, childState);
 
         if (liquid) {
-            entry.addBox(0f,0f,0f, 1.0f, 1.0f, 1.0f);
+            entry.addBox(0f, 0f, 0f, 1.0f, 1.0f, 1.0f);
         } else {
             this.buildBoxesInto(entry, childState);
         }

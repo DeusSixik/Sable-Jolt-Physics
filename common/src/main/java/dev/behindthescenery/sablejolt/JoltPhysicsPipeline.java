@@ -21,11 +21,7 @@ import dev.ryanhcode.sable.api.physics.object.rope.RopePhysicsObject;
 import dev.ryanhcode.sable.api.sublevel.KinematicContraption;
 import dev.ryanhcode.sable.api.sublevel.ServerSubLevelContainer;
 import dev.ryanhcode.sable.api.sublevel.SubLevelContainer;
-import dev.ryanhcode.sable.companion.math.BoundingBox3dc;
-import dev.ryanhcode.sable.companion.math.BoundingBox3i;
-import dev.ryanhcode.sable.companion.math.BoundingBox3ic;
-import dev.ryanhcode.sable.companion.math.Pose3d;
-import dev.ryanhcode.sable.companion.math.Pose3dc;
+import dev.ryanhcode.sable.companion.math.*;
 import dev.ryanhcode.sable.physics.chunk.VoxelNeighborhoodState;
 import dev.ryanhcode.sable.physics.config.PhysicsConfigData;
 import dev.ryanhcode.sable.sublevel.ServerSubLevel;
@@ -59,11 +55,9 @@ import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.level.material.Fluids;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
-import org.joml.Matrix3dc;
-import org.joml.Quaterniond;
-import org.joml.Quaterniondc;
-import org.joml.Vector3d;
-import org.joml.Vector3dc;
+import org.joml.*;
+
+import java.lang.Math;
 
 /**
  * Implementation of {@link PhysicsPipeline} for the Jolt physics engine.
@@ -112,8 +106,18 @@ public class JoltPhysicsPipeline implements PhysicsPipeline {
      * Sable adopts them (handleChunkSectionAddition) or they expire.
      */
     private final Long2LongOpenHashMap provisionalSections = new Long2LongOpenHashMap();
+    // Reusable scratch for contraption pose uploads (server thread only).
+    private final Vector3d tmpContraptionPos = new Vector3d();
+    private final Vector3d tmpLinVel = new Vector3d();
+    private final Vector3d tmpAngVel = new Vector3d();
+    private final Quaterniond tmpQuat = new Quaterniond();
+    private final Vector3d tmpCollisionPoint = new Vector3d();
     private JoltPhysicsScene scene;
     private JoltVoxelColliderBakery colliderBakery;
+    /**
+     * Ids handed out before init (never expected); far from the scene's range.
+     */
+    private int fallbackRuntimeId = 1 << 30;
 
     public JoltPhysicsPipeline(final ServerLevel level) {
         this.level = level;
@@ -130,6 +134,81 @@ public class JoltPhysicsPipeline implements PhysicsPipeline {
      */
     private static int packBlockState(final VoxelNeighborhoodState state, final int colliderID, final int fluidLevel) {
         return ((int) state.byteRepresentation() & 0xFF) | ((fluidLevel & 0xF) << 8) | (colliderID << 16);
+    }
+
+    private static int unpackX(final long key) {
+        return (int) (key >> 42);
+    }
+
+    private static int unpackY(final long key) {
+        return (int) ((key << 44) >> 44);
+    }
+
+    private static int unpackZ(final long key) {
+        return (int) ((key << 22) >> 42);
+    }
+
+    private static Object2IntOpenHashMap<BlockState> newResolveCache() {
+        final Object2IntOpenHashMap<BlockState> cache = new Object2IntOpenHashMap<>(16);
+        cache.defaultReturnValue(-1);
+        return cache;
+    }
+
+    /**
+     * Resolves the per-state part of a voxel word (collider id + fluid level),
+     * caching by {@code BlockState}: a section holds thousands of voxels but
+     * only a handful of distinct states. Returns
+     * {@code (colliderValue << 4) | fluidLevel}.
+     *
+     * @param solid whether the voxel is solid for collision; a solid block whose
+     *              collider has no boxes yet gets them (re)computed here, on the
+     *              server thread, never during shape rebuilds
+     */
+    private static int resolveVoxel(final Object2IntOpenHashMap<BlockState> cache,
+                                    final JoltVoxelColliderBakery bakery, final BlockState blockState, final boolean solid) {
+        int cached = cache.getInt(blockState);
+        if (cached == -1) {
+            final JoltVoxelColliderData data = bakery.getPhysicsDataForBlock(blockState);
+            if (solid && data != null && !data.isFluid && !data.hasBoxes()) {
+                data.ensureBoxes(bakery);
+            }
+            final int colliderValue = data == null ? 0 : data.colliderHandle + 1;
+            cached = (colliderValue << 4) | (blockState.getFluidState().getAmount() & 0xF);
+            cache.put(blockState, cached);
+        }
+        return cached;
+    }
+
+    private static boolean isSolidState(final VoxelNeighborhoodState state) {
+        return state == VoxelNeighborhoodState.FACE || state == VoxelNeighborhoodState.EDGE || state == VoxelNeighborhoodState.CORNER;
+    }
+
+    private static int ownerOf(@Nullable final SubLevelContainer container, final int chunkX, final int chunkZ) {
+        if (container == null || !container.inBounds(chunkX, chunkZ)) {
+            return -1;
+        }
+        final LevelPlot plot = container.getPlot(chunkX, chunkZ);
+        return plot != null && plot.getSubLevel() instanceof final ServerSubLevel subLevel ? subLevel.getRuntimeId() : -1;
+    }
+
+    /**
+     * The staff passes a zero world anchor and absolute, rotated motor targets.
+     */
+    private static boolean isZeroAnchor(final Vector3dc p) {
+        return p.x() == 0.0 && p.y() == 0.0 && p.z() == 0.0;
+    }
+
+    private static double cachedMass(final Int2DoubleOpenHashMap cache, final int id,
+                                     @Nullable final ServerSubLevel subLevel) {
+        if (subLevel == null) {
+            return Double.MAX_VALUE;
+        }
+        double mass = cache.get(id);
+        if (Double.isNaN(mass)) {
+            mass = subLevel.getMassTracker().getMass();
+            cache.put(id, mass);
+        }
+        return mass;
     }
 
     private JoltPhysicsScene scene() {
@@ -344,18 +423,6 @@ public class JoltPhysicsPipeline implements PhysicsPipeline {
         }
     }
 
-    private static int unpackX(final long key) {
-        return (int) (key >> 42);
-    }
-
-    private static int unpackY(final long key) {
-        return (int) ((key << 44) >> 44);
-    }
-
-    private static int unpackZ(final long key) {
-        return (int) ((key << 22) >> 42);
-    }
-
     /**
      * Removes a {@link SubLevel} from the physics pipeline.
      */
@@ -439,41 +506,6 @@ public class JoltPhysicsPipeline implements PhysicsPipeline {
 
         this.updateContraptionPose(contraption, 1.0f);
         scene.setLocalBounds(id, localBounds.minX(), localBounds.minY(), localBounds.minZ(), localBounds.maxX(), localBounds.maxY(), localBounds.maxZ());
-    }
-
-    private static Object2IntOpenHashMap<BlockState> newResolveCache() {
-        final Object2IntOpenHashMap<BlockState> cache = new Object2IntOpenHashMap<>(16);
-        cache.defaultReturnValue(-1);
-        return cache;
-    }
-
-    /**
-     * Resolves the per-state part of a voxel word (collider id + fluid level),
-     * caching by {@code BlockState}: a section holds thousands of voxels but
-     * only a handful of distinct states. Returns
-     * {@code (colliderValue << 4) | fluidLevel}.
-     *
-     * @param solid whether the voxel is solid for collision; a solid block whose
-     *              collider has no boxes yet gets them (re)computed here, on the
-     *              server thread, never during shape rebuilds
-     */
-    private static int resolveVoxel(final Object2IntOpenHashMap<BlockState> cache,
-                                    final JoltVoxelColliderBakery bakery, final BlockState blockState, final boolean solid) {
-        int cached = cache.getInt(blockState);
-        if (cached == -1) {
-            final JoltVoxelColliderData data = bakery.getPhysicsDataForBlock(blockState);
-            if (solid && data != null && !data.isFluid && !data.hasBoxes()) {
-                data.ensureBoxes(bakery);
-            }
-            final int colliderValue = data == null ? 0 : data.colliderHandle + 1;
-            cached = (colliderValue << 4) | (blockState.getFluidState().getAmount() & 0xF);
-            cache.put(blockState, cached);
-        }
-        return cached;
-    }
-
-    private static boolean isSolidState(final VoxelNeighborhoodState state) {
-        return state == VoxelNeighborhoodState.FACE || state == VoxelNeighborhoodState.EDGE || state == VoxelNeighborhoodState.CORNER;
     }
 
     /**
@@ -675,14 +707,6 @@ public class JoltPhysicsPipeline implements PhysicsPipeline {
         scene.changeBlocks(batchX, batchY, batchZ, batchPacked, batchOwner, n);
     }
 
-    private static int ownerOf(@Nullable final SubLevelContainer container, final int chunkX, final int chunkZ) {
-        if (container == null || !container.inBounds(chunkX, chunkZ)) {
-            return -1;
-        }
-        final LevelPlot plot = container.getPlot(chunkX, chunkZ);
-        return plot != null && plot.getSubLevel() instanceof final ServerSubLevel subLevel ? subLevel.getRuntimeId() : -1;
-    }
-
     @Override
     public void onStatsChanged(@NotNull final ServerSubLevel subLevel) {
         this.assertBodyValid(subLevel);
@@ -853,14 +877,6 @@ public class JoltPhysicsPipeline implements PhysicsPipeline {
     }
 
     /**
-     * The physics staff passes the ZERO sentinel as pos1 and drives the motors
-     * with per-tick render-frame targets; that selects the render-frame servo.
-     */
-    private static boolean isZeroAnchor(final Vector3dc p) {
-        return p.x() == 0.0 && p.y() == 0.0 && p.z() == 0.0;
-    }
-
-    /**
      * Updates the config of the physics engine from a data object
      */
     @Override
@@ -878,11 +894,6 @@ public class JoltPhysicsPipeline implements PhysicsPipeline {
         return this.scene != null ? this.scene.nextRuntimeId() : this.fallbackRuntimeId++;
     }
 
-    /**
-     * Ids handed out before init (never expected); far from the scene's range.
-     */
-    private int fallbackRuntimeId = 1 << 30;
-
     private void setMassPropertiesFrom(final int id, final MassData massTracker) {
         final Matrix3dc inertiaTensor = massTracker.getInertiaTensor();
         final double mass = massTracker.getMass();
@@ -895,13 +906,6 @@ public class JoltPhysicsPipeline implements PhysicsPipeline {
             throw new RuntimeException("Body has been removed");
         }
     }
-
-    // Reusable scratch for contraption pose uploads (server thread only).
-    private final Vector3d tmpContraptionPos = new Vector3d();
-    private final Vector3d tmpLinVel = new Vector3d();
-    private final Vector3d tmpAngVel = new Vector3d();
-    private final Quaterniond tmpQuat = new Quaterniond();
-    private final Vector3d tmpCollisionPoint = new Vector3d();
 
     private void updateContraptionPoses() {
         if (this.activeContraptions.isEmpty()) {
@@ -957,19 +961,6 @@ public class JoltPhysicsPipeline implements PhysicsPipeline {
             trackedContraption.lastUploadedAngVel().set(angVel);
             trackedContraption.lastUploadedOrientation().set(rot);
         }
-    }
-
-    private static double cachedMass(final Int2DoubleOpenHashMap cache, final int id,
-                                     @Nullable final ServerSubLevel subLevel) {
-        if (subLevel == null) {
-            return Double.MAX_VALUE;
-        }
-        double mass = cache.get(id);
-        if (Double.isNaN(mass)) {
-            mass = subLevel.getMassTracker().getMass();
-            cache.put(id, mass);
-        }
-        return mass;
     }
 
     private void processCollisionEffects() {

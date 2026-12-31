@@ -1,0 +1,6 @@
+{
+  "required": true,
+  "package": "dev.behindthescenery.sablejolt.gametest.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "mixins": ["GameTestServerMixin"]
+}

@@ -1,7 +1,6 @@
 package dev.behindthescenery.sablejolt.constraint.fixed;
 
 import com.github.stephengold.joltjni.FixedConstraintSettings;
-import com.github.stephengold.joltjni.RVec3;
 import com.github.stephengold.joltjni.Vec3;
 import com.github.stephengold.joltjni.enumerate.EConstraintSpace;
 import dev.behindthescenery.sablejolt.JoltPhysicsScene;
@@ -11,9 +10,15 @@ import dev.ryanhcode.sable.api.physics.constraint.FixedConstraintConfiguration;
 import dev.ryanhcode.sable.api.physics.constraint.FixedConstraintHandle;
 import org.jetbrains.annotations.ApiStatus;
 import org.jetbrains.annotations.Nullable;
+import org.joml.Quaterniond;
 
 @ApiStatus.Internal
 public class JoltFixedConstraintHandle extends JoltConstraintHandle implements FixedConstraintHandle {
+
+    private JoltFixedConstraintHandle(final JoltPhysicsScene scene, final long handle) {
+        super(scene);
+        this.attach(handle);
+    }
 
     public static JoltFixedConstraintHandle create(final JoltPhysicsScene scene, @Nullable final PhysicsPipelineBody bodyA, @Nullable final PhysicsPipelineBody bodyB, final FixedConstraintConfiguration config) {
         final JoltPhysicsScene.SableBody sbA = bodyA == null ? null : scene.body(bodyA.getRuntimeId());
@@ -42,15 +47,12 @@ public class JoltFixedConstraintHandle extends JoltConstraintHandle implements F
         record.joltIdB = joltB;
         record.constraint = constraint;
         record.contactsEnabled = false;
-        record.fixedContacts = true;
         final long id = scene.registerJoint(record);
 
-        return new JoltFixedConstraintHandle(scene, id);
-    }
-
-    private JoltFixedConstraintHandle(final JoltPhysicsScene scene, final long handle) {
-        super(scene);
-        this.attach(handle);
+        final var handle = new JoltFixedConstraintHandle(scene, id);
+        handle.lockedMask = 0b111111;
+        handle.localFrame1 = new Quaterniond(q);
+        return handle;
     }
 
     public static Vec3 rotate(final float qx, final float qy, final float qz, final float qw,

@@ -1,0 +1,11 @@
+modLoader = "javafml"
+loaderVersion = "[4,)"
+license = "LGPL-3.0"
+
+[[mods]]
+modId = "sable_jolt_tests"
+version = "1.0"
+displayName = "Sable Jolt GameTests"
+
+[[mixins]]
+config = "sable_jolt_tests.mixins.json"

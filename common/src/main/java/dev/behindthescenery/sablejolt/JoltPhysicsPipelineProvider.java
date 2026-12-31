@@ -23,14 +23,6 @@ public final class JoltPhysicsPipelineProvider implements PhysicsPipelineProvide
 
     private static volatile boolean announced;
 
-    @Override
-    public @NotNull PhysicsPipeline createPipeline(@NotNull final ServerLevel level) {
-        if (useJolt()) {
-            return new JoltPhysicsPipeline(level);
-        }
-        return new RapierPhysicsPipeline(level);
-    }
-
     /**
      * Whether new pipelines should use Jolt: enabled in the config and the
      * natives load on this system.
@@ -50,5 +42,13 @@ public final class JoltPhysicsPipelineProvider implements PhysicsPipelineProvide
             }
         }
         return jolt;
+    }
+
+    @Override
+    public @NotNull PhysicsPipeline createPipeline(@NotNull final ServerLevel level) {
+        if (useJolt()) {
+            return new JoltPhysicsPipeline(level);
+        }
+        return new RapierPhysicsPipeline(level);
     }
 }
