@@ -157,6 +157,7 @@ public class JoltGenericConstraintHandle extends JoltConstraintHandle implements
         }
         if (linear) constraint.setTranslationLimits(lower, upper);
         else constraint.setRotationLimits(lower, upper);
+        motors.restore(constraint);
     }
 
     @Override

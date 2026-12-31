@@ -611,6 +611,122 @@ class PhysicsParityTest {
         checks.verify();
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void releaseSleepingSupport(boolean fixed) {
+        start(-11);
+        var box = new Box(10, 64, 10, new Quaterniond());
+        var anchor = new Vector3d(10, 64, 0);
+        List<? extends PhysicsConstraintHandle> pair;
+        if (fixed) {
+            long id = Rapier3D.addFixedConstraint(rapier.handle, -1, box.reference.getRuntimeId(),
+                    10, 64, 0, 0, 0, 0, 0, 0, 0, 1);
+            var config = new FixedConstraintConfiguration(anchor, new Vector3d(), new Quaterniond());
+            pair = List.of(new RapierFixedConstraintHandle(rapier.handle, id),
+                    JoltFixedConstraintHandle.create(jolt, null, box, config));
+        } else {
+            pair = joint(null, box, anchor, Set.of(LINEAR_X, LINEAR_Y, LINEAR_Z));
+        }
+        for (int i = 0; i < 400; i++) advance();
+        assertFalse(jolt.body(box.getRuntimeId()).body.isActive());
+        pair.forEach(PhysicsConstraintHandle::remove);
+        for (int i = 0; i < 16; i++) {
+            advance();
+            box.comparePose(0.05, 1);
+        }
+        assertTrue(box.expected.position().y() < 63.2);
+        checks.verify();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"none", "present", "add", "remove"})
+    void sleepTimeIndependentOfRemoteRope(String mode) {
+        start(0);
+        var box = new Box(10, 64, 10, new Quaterniond());
+        List<RopeHandle> ropes = List.of();
+        for (int i = 0; i < 84; i++) {
+            if (!mode.equals("none") && i == (mode.equals("add") ? 40 : 0)) {
+                var points = List.of(new Vector3d(1000, 64, 0), new Vector3d(1000, 63, 0));
+                ropes = List.of(RapierRopeHandle.create(rapier.handle, 0.1, points),
+                        JoltRopeHandle.create(jolt, 0.1, points));
+                for (var rope : ropes) rope.setAttachment(RopeHandle.AttachmentPoint.START, points.getFirst(), null);
+            }
+            if (mode.equals("remove") && i == 40) ropes.forEach(RopeHandle::remove);
+            advance();
+            if (!jolt.body(box.getRuntimeId()).body.isActive()) break;
+        }
+        assertFalse(jolt.body(box.getRuntimeId()).body.isActive(), "Still awake after " + step * DT + " s");
+        assertEquals(2.0, step * DT, DT + 1e-6);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void motorRetainsCapAcrossRetarget(boolean angular) {
+        start(0);
+        var box = new Box(10, 64, 10, new Quaterniond());
+        var anchor = new Vector3d(10, 64, 0);
+        var pair = joint(null, box, anchor, Set.of());
+        var axis = angular ? ANGULAR_X : LINEAR_X;
+        for (var handle : pair) handle.setMotor(axis, 0.5, 100, 10, true, 1);
+        advance();
+        for (var handle : pair) handle.setMotor(axis, 1, 100, 10, false, 0);
+        for (int i = 0; i < 10; i++) {
+            if (i == 4) {
+                for (var handle : pair) handle.setFrame1(anchor, new Quaterniond());
+            }
+            advance();
+            box.comparePose(0.005, 0.5);
+        }
+        // A new explicit cap must still replace the old one.
+        for (var handle : pair) handle.setMotor(axis, 1, 100, 10, true, 10);
+        for (int i = 0; i < 10; i++) {
+            advance();
+            box.comparePose(0.005, 0.5);
+        }
+        checks.verify();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"xy", "xyz", "lockedX", "lockAfterMotor", "dampedX", "offX", "mixedSigns"})
+    void angularMotorComponents(String mode) {
+        start(0);
+        var box = new Box(10, 64, 10, new Quaterniond());
+        var pair = joint(null, box, new Vector3d(10, 64, 0),
+                mode.equals("lockedX") ? Set.of(ANGULAR_X) : Set.of());
+        for (var handle : pair) {
+            double stiffness = mode.equals("dampedX") || mode.equals("offX") ? 0 : 100;
+            handle.setMotor(ANGULAR_X, mode.equals("mixedSigns") ? -0.35 : 0.8, stiffness,
+                    mode.equals("offX") ? 0 : 16, false, 0);
+            handle.setMotor(ANGULAR_Y, 0.8, 100, 16, false, 0);
+            if (mode.equals("xyz")) handle.setMotor(ANGULAR_Z, 0.8, 100, 16, false, 0);
+            if (mode.equals("lockAfterMotor")) handle.lockAxes(ANGULAR_X);
+        }
+        for (int i = 0; i < 60; i++) {
+            advance();
+            box.comparePose(0.01, 2);
+        }
+        checks.verify();
+    }
+
+    @Test
+    void incompatibleAngularTargetsStayNormalized() {
+        start(0);
+        var box = new Box(10, 64, 10, new Quaterniond());
+        var candidate = joint(null, box, new Vector3d(10, 64, 0), Set.of()).getLast();
+        // Three simultaneous quarter turns require a quaternion with |xyz| > 1.
+        // Only check Jolt's fallback here, since no pose can meet all three.
+        for (var axis : ANGULAR) candidate.setMotor(axis, Math.PI / 2, 100, 16, false, 0);
+        for (int i = 0; i < 60; i++) {
+            advance();
+            box.read();
+            assertEquals(1, box.getPose().orientation().lengthSquared(), 1e-5);
+        }
+        var q = box.getPose().orientation();
+        assertEquals(0, q.w(), 0.01);
+        assertEquals(q.x(), q.y(), 0.01);
+        assertEquals(q.y(), q.z(), 0.01);
+    }
+
     @Test
     void staffLockResistsImpulse() {
         start(-11);

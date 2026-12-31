@@ -8,7 +8,9 @@ import dev.behindthescenery.sablejolt.collider.JoltVoxelColliderBakery;
 import dev.behindthescenery.sablejolt.collider.JoltVoxelColliderData;
 import dev.behindthescenery.sablejolt.constraint.generic.JoltGenericConstraintHandle;
 import dev.ryanhcode.sable.Sable;
+import it.unimi.dsi.fastutil.doubles.DoubleArrayFIFOQueue;
 import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.ints.IntArrayFIFOQueue;
 import it.unimi.dsi.fastutil.ints.IntArrayList;
 import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
@@ -71,6 +73,8 @@ public final class JoltPhysicsScene {
      * pipeline's 25 * minMass force threshold), i.e. 0.625 m/s per body.
      */
     private static final float REPORT_SPEED = 0.55f;
+    private static final float SLEEP_SECONDS = 2.0f;
+    private static final float SLEEP_SPEED = 0.15f;
 
     /**
      * Bitmask of all DOFs, used when overriding mass properties.
@@ -324,7 +328,13 @@ public final class JoltPhysicsScene {
     private long lastCapacityWarnNanos;
     private long lastUpdateErrorNanos;
     private boolean hasExternalImpulse;
+    private double releaseTimeRemaining;
     private int collisionSteps = 1;
+    private final DoubleArrayFIFOQueue sleepDurations = new DoubleArrayFIFOQueue();
+    private final IntArrayFIFOQueue sleepDivisors = new IntArrayFIFOQueue();
+    private double sleepWindowSeconds;
+    private double sleepWindowNativeSeconds;
+    private float nativeSleepDelay = SLEEP_SECONDS;
     /**
      * Whether any tracked body currently holds a huge compound; maintained by
      * {@link #refreshBodySnapshot} so the pre-step job-system choice needs no
@@ -439,8 +449,8 @@ public final class JoltPhysicsScene {
         physics.setUseManifoldReduction(true);
         if (this.rapierMode) {
             // Rapier sub-levels sleep below 0.15 m/s and 0.15 rad/s after 2 s.
-            physics.setPointVelocitySleepThreshold(0.15f);
-            physics.setTimeBeforeSleep(2.0f);
+            physics.setPointVelocitySleepThreshold(SLEEP_SPEED);
+            physics.setTimeBeforeSleep(SLEEP_SECONDS);
         }
         this.system.setPhysicsSettings(physics);
 
@@ -2522,12 +2532,16 @@ public final class JoltPhysicsScene {
         final boolean reducedSolver = !this.rapierMode && heavyBody && this.joints.isEmpty();
         // Rapier integrates between solver iterations. A single Jolt integration
         // per game substep overdamps fast motors and shifts the suspension phase.
-        final boolean driven = this.hasExternalImpulse || !this.joints.isEmpty() || !this.ropes.isEmpty();
+        final boolean driven = this.hasExternalImpulse || this.releaseTimeRemaining > 0
+                || !this.joints.isEmpty() || !this.ropes.isEmpty();
         final int steps = this.rapierMode && driven ? Math.clamp((int) Math.ceil(timeStep * 120.0), 1, 6) : 1;
         this.hasExternalImpulse = false;
-        if (reducedSolver != this.reducedSolverApplied || steps != this.collisionSteps) {
+        this.releaseTimeRemaining = Math.max(0, this.releaseTimeRemaining - timeStep);
+        final float sleepDelay = this.rapierMode ? this.sleepDelayForStep(timeStep, steps) : SLEEP_SECONDS;
+        if (reducedSolver != this.reducedSolverApplied || steps != this.collisionSteps || sleepDelay != this.nativeSleepDelay) {
             this.reducedSolverApplied = reducedSolver;
             this.collisionSteps = steps;
+            this.nativeSleepDelay = sleepDelay;
             this.applySolverSettings();
         }
 
@@ -3562,6 +3576,13 @@ public final class JoltPhysicsScene {
         if (rec.constraint != null) {
             this.removeConstraint(rec.constraint);
             rec.constraint = null;
+            // Rapier removes impulse joints with wake_up=true. A body that
+            // slept on a world support otherwise stays suspended indefinitely.
+            this.wakeJointBody(rec.joltIdA);
+            this.wakeJointBody(rec.joltIdB);
+            // Keep the finer integration for the first game tick of free
+            // motion, even if this was the last support in the scene.
+            if (this.rapierMode && this.joints.isEmpty()) this.releaseTimeRemaining = 1.0 / 20.0;
         }
     }
 
@@ -3907,10 +3928,35 @@ public final class JoltPhysicsScene {
         return -(double) this.collisionSteps / this.rapierSolverIterations;
     }
 
+    private float sleepDelayForStep(double dt, int steps) {
+        // Jolt advances sleep timers only on the last collision step, by
+        // dt / steps. Sum these increments over the last two simulated seconds.
+        // Dividing by the current step count alone would put unrelated bodies
+        // to sleep early when a rope appears and late when it disappears.
+        if (!(dt > 0) || !Double.isFinite(dt)) return this.nativeSleepDelay;
+        this.sleepDurations.enqueue(dt);
+        this.sleepDivisors.enqueue(steps);
+        this.sleepWindowSeconds += dt;
+        this.sleepWindowNativeSeconds += dt / steps;
+        while (this.sleepWindowSeconds - this.sleepDurations.firstDouble() >= SLEEP_SECONDS) {
+            double elapsed = this.sleepDurations.dequeueDouble();
+            this.sleepWindowSeconds -= elapsed;
+            this.sleepWindowNativeSeconds -= elapsed / this.sleepDivisors.dequeueInt();
+        }
+        // Clip the oldest step at the window boundary, or extend it at startup.
+        return (float) (this.sleepWindowNativeSeconds
+                + (SLEEP_SECONDS - this.sleepWindowSeconds) / this.sleepDivisors.firstInt());
+    }
+
     private void applySolverSettings() {
         // Share the configured iteration budget between internal integration steps.
         final int divisor = this.reducedSolverApplied ? 2 : this.collisionSteps;
         final var settings = this.system.getPhysicsSettings();
+        if (this.rapierMode) {
+            settings.setTimeBeforeSleep(this.nativeSleepDelay);
+            // Jolt's allowed point displacement is the product of these settings.
+            settings.setPointVelocitySleepThreshold(SLEEP_SPEED * SLEEP_SECONDS / this.nativeSleepDelay);
+        }
         settings.setNumVelocitySteps(Math.max(5, Math.ceilDiv(this.configuredVelocitySteps, divisor)));
         settings.setNumPositionSteps(Math.max(2, Math.ceilDiv(this.configuredPositionSteps, divisor)));
         this.system.setPhysicsSettings(settings);

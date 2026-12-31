@@ -54,7 +54,7 @@ public final class CreatePhysicsTests {
         return BuiltInRegistries.BLOCK.getOptional(ResourceLocation.parse(name)).orElseThrow().defaultBlockState();
     }
 
-    @GameTest(template = "room")
+    @GameTest(template = "room", timeoutTicks = 240)
     public static void simulatedStaff(GameTestHelper helper) {
         var system = physics(helper);
         helper.assertTrue(ModList.get().isLoaded("aeronautics"), "Aeronautics bundle not loaded");
@@ -67,15 +67,17 @@ public final class CreatePhysicsTests {
             staff.toggleLock(body.getUniqueId());
             helper.assertTrue(staff.isLocked(body), "Simulated failed to lock body");
             system.getPhysicsHandle(body).applyLinearImpulse(new Vector3d(0, body.getMassTracker().getMass(), 0));
-            helper.startSequence().thenExecuteAfter(12, () -> {
+            // Let both engines put the locked body to sleep before releasing it.
+            helper.startSequence().thenExecuteAfter(200, () -> {
                 double drift = body.logicalPose().position().distance(anchor);
                 measure("simLock", drift);
                 helper.assertTrue(staff.isLocked(body) && drift < 0.05, "Simulated lost lock, drift " + drift);
                 staff.toggleLock(body.getUniqueId());
                 helper.assertTrue(!staff.isLocked(body), "Simulated failed to unlock body");
             }).thenExecuteAfter(8, () -> {
-                helper.assertTrue(!body.isRemoved() && body.logicalPose().position().y < anchor.y - 0.2,
-                        "Body did not fall after unlocking");
+                double fall = anchor.y - body.logicalPose().position().y;
+                measure("simReleasedFall", fall);
+                helper.assertTrue(!body.isRemoved() && fall > 0.2, "Fall after unlocking " + fall);
             }).thenSucceed();
         });
     }

@@ -48,7 +48,8 @@ def tolerances = [winch: 0.05, lockDrift: 0.05, releasedFall: 0.05, bogieSlip: 0
                   dampedFall: 0.05, staffLift: 0.05, rideHeight: 0.05, suddenWinch: 0.05]
 if (withCreate) tolerances.putAll([simLock: 0.05, simRope: 0.05, hose: 0.05, offroadHeight: 0.05,
                                   hoseSlip: 0.05, plateDrift: 0.05, standingHeight: 0.05,
-                                  dragError: 0.05, dragBacktrack: 0.05, offroadCompression: 0.05])
+                                  dragError: 0.05, dragBacktrack: 0.05, offroadCompression: 0.05,
+                                  simReleasedFall: 0.05])
 def servers = ['rapier', 'jolt'].collect { backend ->
     def runName = "physicsGameTest${backend.capitalize()}"
     def serverDir = withCreate ? "build/gameTest/create/$backend" : "build/gameTest/$backend"
